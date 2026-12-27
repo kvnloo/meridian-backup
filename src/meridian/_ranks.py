@@ -264,13 +264,17 @@ class _Recall:
         own[:, -1] |= ~own.any(1)
         self.around = around[~own].view(self.rows, -1)[:, self.columns].to(xp.int32).contiguous()
 
-    def forces(self, Y: xp.Tensor, g: xp.Tensor, lack: xp.Tensor | None = None) -> None:
+    def forces(self, Y: xp.Tensor, g: xp.Tensor, lack: xp.Tensor | None = None, table=None) -> None:
         """Adds the downhill direction to g. lack: how much less room every row of the map has than it should keep, as the logarithm of a radius."""
         m, w, sizes = self.near.shape[1], len(self.columns), len(self.sizes)
         lanes = WARP if Y.is_cuda and max(m, w, sizes) <= WARP else 1
+        numbers = self.rows, self.first, m, w, self.ranked, sizes, self.middle, _ENTROPY
+        if table is not None:
+            from ._host.ops import packed_forces
+            if packed_forces(table, Y, self.fixed, g, self.radius, lack, numbers):
+                return
         _run(self.code, b"rank_warp" if lanes == WARP else b"rank_forces",
-             (Y, self.near, self.around, *self.fixed, g, self.radius, lack),
-             (self.rows, self.first, m, w, self.ranked, sizes, self.middle, _ENTROPY), self.rows * lanes)
+             (Y, self.near, self.around, *self.fixed, g, self.radius, lack), numbers, self.rows * lanes)
 
     def mean_around(self, x: xp.Tensor, step: int = 1 << 20) -> xp.Tensor:
         """For every row the mean of x over the rows up to the edge of its largest disc."""
@@ -278,6 +282,10 @@ class _Recall:
         ranks = xp.tensor([-1, *self.columns, tail], device=x.device, dtype=x.dtype)
         share = 0.5 * (ranks[2:] - ranks[:-2])                                           # the ranks that every column stands for
         share, out = share / share.sum(), xp.empty_like(x)
+        if not x.is_cuda and xp.is_tensor(self.around):
+            from . import _host
+            if _host.run("mean_value", (x, self.around, share, out), ()):
+                return out
         if not xp.is_tensor(self.around):
             xp.cuda.synchronize(x.device)                                             # the device may still be writing the table
         for a in range(0, len(x), step):
@@ -293,13 +301,19 @@ def _climb(y: xp.Tensor, terms: list, epochs: int, copied: xp.Tensor | None = No
         return False
     g, typical, search = xp.zeros_like(y), 0.0, {steps * z // _LISTS for z in range(_LISTS)}
     room = wanted = lack = None
+    tables = [None] * len(terms)
+    if not y.is_cuda:
+        from ._host.ops import pack_map, rank_layout
+        tables = [rank_layout(t.near, len(t.columns), t.first) for t, _ in terms]
     for step in range(steps):
-        for term, at in terms:
+        for j, (term, at) in enumerate(terms):
             if step in search:
                 term.search(at)
+                if tables[j] is not None and not pack_map(tables[j], term.around, term.first):
+                    tables[j] = None
                 if room is not None:
                     wanted = term.mean_around(room)
-            term.forces(at, g, lack)
+            term.forces(at, g, lack, tables[j])
         radius = terms[0][0].radius
         if step == 0:
             typical = float(radius.median())
@@ -360,4 +374,4 @@ def join(Y: xp.Tensor, new: xp.Tensor, near: xp.Tensor, among: xp.Tensor, k: int
 
 def _run(code, name, tensors, scalars, N):
     if not _launch_ex(code, name, tensors, scalars, (N + 127) // 128, 128):
-        raise RuntimeError("MERIDIAN needs cuda-bindings to optimise every row on a GPU")
+        raise RuntimeError("MERIDIAN needs the CUDA driver runtime to optimise every row on a GPU")

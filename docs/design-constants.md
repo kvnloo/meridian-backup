@@ -1,4 +1,4 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.24.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.25.0)
 
 MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is an explicit audit of the principal fixed constants in `v0.16.1` (31 swept, derived, structural, edge-case, or opt-in; 21 documented without full 0.5×/2× GPU sweeps (including `perp_init` and `eps = 1e-6`), 13 of them medium-severity).
 

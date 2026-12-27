@@ -106,6 +106,10 @@ def _upload(src, dev):
 class AffineRows:
     """Private read-only row source. Gather indices are produced by the fitter."""
 
+    @property
+    def is_cuda(self) -> bool:
+        return self.device.type == "cuda"
+
     def __init__(self, raw, shift, scale, index=None):
         self.raw, self.shift, self.scale, self.index = raw, shift, scale, index
         self.factor = shift.new_tensor(1.0 / scale)

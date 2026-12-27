@@ -1,2 +1,3 @@
-include packaging/build_cuda.py
+include packaging/build_cuda.py packaging/build_manylinux.sh
+recursive-include src/meridian/_host *.cpp *.hpp
 include tests/conftest.py

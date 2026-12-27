@@ -527,6 +527,27 @@ def dot(dev, a, b, shape, strides, dtype, bias=None, alpha=1.0, distances=False,
             key, args = "short_" + key, (*args, width)
         dev.launch(_MATH, key, args, min(groups, (1 << 31) - 1))
         return out
+    # Optional lazy cuBLAS GEMM for wide/large contiguous or transposed products
+    # (never opens libcublas on ordinary small-D workloads; falls back cleanly if absent).
+    if batches == 1 and bias is None and k > 1024 and m * n * k >= (1 << 24):
+        ai_i, aj_i, bi_i, bj_i = map(int, strides[:4])
+        a_ok = (aj_i == 1 and (m == 1 or ai_i >= k)) or (ai_i == 1 and (k == 1 or aj_i >= m))
+        b_ok = (bj_i == 1 and (k == 1 or bi_i >= n)) or (bi_i == 1 and (n == 1 or bj_i >= k))
+        if a_ok and b_ok and dev.planner is None:
+            cb = dev.cublas()
+            if cb is not None:
+                _, handle, sgemm, dgemm, _ = cb
+                op_a = 0 if aj_i == 1 else 1
+                lda = max(ai_i if aj_i == 1 else aj_i, k if aj_i == 1 else m, 1)
+                op_b = 0 if bj_i == 1 else 1
+                ldb = max(bi_i if bj_i == 1 else bj_i, n if bj_i == 1 else k, 1)
+                c_type = ct.c_float if single else ct.c_double
+                c_alpha, c_beta = c_type(alpha), c_type(0.0)
+                gemm = sgemm if single else dgemm
+                st = gemm(handle, op_b, op_a, n, m, k, ct.byref(c_alpha),
+                          b.data_ptr(), ldb, a.data_ptr(), lda, ct.byref(c_beta), out.data_ptr(), max(n, 1))
+                if st == 0:
+                    return out
     scale = ct.c_float(alpha) if single else ct.c_double(alpha)
     # The y- and z-grid dimensions are each at most 65535. Offset whole
     # batches and groups of rows; never split an individual dot product.

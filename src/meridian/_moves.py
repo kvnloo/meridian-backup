@@ -128,8 +128,12 @@ class Moves:
         graph, links, gen, N, dev = self.graph, self.links, self.gen, len(Y), Y.device
         piece, size = self.pieces(Y, graph.k / count)
         P = len(size)
-        center = xp.zeros((P, 2), device=dev).index_add_(0, piece, Y) / size[:, None]
-        spread = xp.zeros(P, device=dev).index_add_(0, piece, (Y - center.index_select(0, piece)).square().sum(1)) / size
+        from . import _host
+        if not Y.is_cuda:
+            center, spread = Y.new_empty((P, 2)), Y.new_empty((P,))
+        if Y.is_cuda or not _host.run("component_moments", (Y, piece, size, center, spread), ()):
+            center = xp.zeros((P, 2), device=dev).index_add_(0, piece, Y) / size[:, None]
+            spread = xp.zeros(P, device=dev).index_add_(0, piece, (Y - center.index_select(0, piece)).square().sum(1)) / size
         radius = (2.0 * spread + 1.0 / count).sqrt_()
         free = (size <= min(count, _LARGEST)) & (size < N)
         bold = xp.rand(P, device=dev, generator=gen) < 0.5                                    # two pieces must not swap places: the other half goes only to pieces that stay
@@ -212,19 +216,32 @@ class Moves:
             steps, has = xp.zeros((_TRIES, P, 2), device=dev), xp.zeros((_TRIES, P), device=dev, dtype=xp.bool)
             rand = lambda *sh: xp.rand(sh, device=dev, generator=gen)
             some = lambda high: xp.randint(0, high, (m, n), device=dev, generator=gen)
+            from . import _host
             for t in parts:
-                target = graph.idx[row, some(graph.k)]
+                # Draw once, in exactly the same order for both executors.
+                near = some(graph.k)
+                level = coin = pick = None
+                chance = far_mass / (1.0 + far_mass)
                 if far_mass > 0.0:
                     level = xp.multinomial(weight, m * n, replacement=True, generator=gen).view(m, n)
-                    target = xp.where(rand(m, n) < far_mass / (1.0 + far_mass), links.to[row, level * links.s + some(links.s)], target)
-                    del level
-                ticket = (some(1 << 31) << 32) + xp.arange(n, device=dev)
-                to = piece[target]
-                ticket = xp.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
-                drawn = xp.full((m, P), -1, device=dev, dtype=xp.int64).scatter_reduce_(1, of.expand(m, n), ticket, "amax")
-                has[t:t + m] = drawn >= 0
-                target = target.gather(1, (drawn & 0xFFFFFFFF).clamp_max_(n - 1))
-                del ticket, drawn, to
+                    coin = rand(m, n)
+                    pick = some(links.s)
+                ticket = some(1 << 31)
+                target = xp.empty((m, P), device=dev, dtype=xp.int32)
+                far_to, tags = (links.to, links.rev_level) if level is not None else (None, None)
+                if not _host.run("choose", (graph.idx, piece, row32, ends, bold, near, ticket, level,
+                                            coin, pick, far_to, tags, target, has[t:t + m]), (shape[1], chance)):
+                    target = graph.host_ids(row, near)
+                    if level is not None:
+                        target = xp.where(coin < chance, links.select(row, level * links.s + pick), target)
+                    ticket = (ticket << 32) + xp.arange(n, device=dev)
+                    to = piece[target]
+                    ticket = xp.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
+                    drawn = xp.full((m, P), -1, device=dev, dtype=xp.int64).scatter_reduce_(1, of.expand(m, n), ticket, "amax")
+                    has[t:t + m] = drawn >= 0
+                    target = target.gather(1, (drawn & 0xFFFFFFFF).clamp_max_(n - 1))
+                    del drawn, to
+                del near, ticket, level, coin, pick
                 angle = 2.0 * xp.pi * rand(m, total_pieces)[:, active]
                 steps[t:t + m] = (Y[target] + radius[:, None] * xp.stack([angle.cos(), angle.sin()], 2) - center) * has[t:t + m, :, None]
             del center, radius, angle, target, active
@@ -233,10 +250,23 @@ class Moves:
             rows, From = row.repeat(m), A.repeat(m, 1)
             rows32, block = rows.to(xp.int32), n * xp.arange(m, device=dev, dtype=xp.int32)[:, None]
             first, last = (ends[of] + block).view(-1), (ends[of + 1] + block).view(-1)
-            places = lambda: ((slice(t, t + m), (A + steps[t:t + m, of]).view(-1, 2).contiguous()) for t in parts)
-            for t, B in places():
-                _run(b"link_change", (Y, B, rows32, piece, graph.idx, graph.w, graph.ptr, graph.rev, graph.rev_w, *table, weight, kept, width2, part), (m * n, graph.k, *shape), m * n)
-                change[t] = rho * part.view(m, n)
+            sites = xp.empty((m * n, 2), device=dev)
+
+            def places():
+                for t in parts:
+                    if not _host.run("spaces", (A, steps[t:t + m], of, sites), ()):
+                        sites.copy_((A + steps[t:t + m, of]).view(-1, 2))
+                    yield slice(t, t + m), sites
+            graph_arrays = graph.idx, graph.w, graph.ptr, graph.rev, graph.rev_w
+            edges_for_trial = (*graph_arrays, *table, weight, kept, width2)
+            if _host.run("link_change", (Y, steps, row32, piece, *edges_for_trial, has, change),
+                         (n, graph.k, *shape)):
+                change.mul_(rho)
+            else:
+                for t, B in places():
+                    _run(b"link_change", (Y, B, rows32, piece, *edges_for_trial, part),
+                         (m * n, graph.k, *shape), m * n)
+                    change[t] = rho * part.view(m, n)
             fields = [(push, 1.0, 1.0)] + ([] if scales is None else [(p, w, width) for p, (w, width) in zip(scales.pushes, now) if w > 0.0])
             for i, (p, w, width) in enumerate(fields):
                 p(Y / width, keep=True, normalised=i == 0)
@@ -251,9 +281,16 @@ class Moves:
                 p.release()
             if self.order is not None:
                 self.order.locate_patches(Y)
-                for t, B in places():
-                    change[t].addcmul_(share[of], self.order.change(From, B, rows32).view(m, n), value=0.5 * w_order)
-        total = xp.zeros((_TRIES, P), device=dev).index_add_(1, of, change).masked_fill_(~has, 0.0)
+                if _host.available():
+                    values = self.order.targets.trials(A, steps, of, row32, self.order.z, self.order.v)
+                    change.addcmul_(share[of], values.mul_(self.order.w_row), value=0.5 * w_order)
+                    del values
+                else:
+                    for t, B in places():
+                        change[t].addcmul_(share[of], self.order.change(From, B, rows32).view(m, n), value=0.5 * w_order)
+        total = xp.empty((_TRIES, P), device=dev)
+        if dev.type == "cuda" or not _host.run("totals", (change, has, ends, total), ()):
+            total.zero_().index_add_(1, of, change).masked_fill_(~has, 0.0)
         del change, has
         best, which = total.min(0)
         moved = (best < 0.0)[of]

@@ -260,13 +260,26 @@ class MapTree:
 
     def __init__(self, Y: xp.Tensor):
         N, dim = Y.shape
-        self.low = Y.amin(dim=0) if N else Y.new_zeros(dim)
-        self.span = float((Y.amax(dim=0) - self.low).max()) if N else 0.0
+        limits = None
+        if not Y.is_cuda and dim == 2 and N:
+            from . import _host
+            buf = Y.new_empty((4,))
+            if _host.run("bounds", (Y, buf), ()):
+                limits = buf
+        if limits is not None:
+            self.low = limits[:2]
+            self.span = float((limits[2:] - self.low).max())
+        else:
+            self.low = Y.amin(dim=0) if N else Y.new_zeros(dim)
+            self.span = float((Y.amax(dim=0) - self.low).max()) if N else 0.0
         self.depth = min(62 // max(dim, 1), 20) if self.span > 0.0 else 0               # float32 tells no finer cells apart
         code = xp.zeros(N, device=Y.device, dtype=xp.int64)
+        from . import _host
         if self.depth and _gpu_tree(Y):
             _launch_ex(source(dim), b"morton", (Y.contiguous(), self.low, code), (N, self.depth, self.span), (N + _THREADS - 1) // _THREADS, _THREADS)
-        elif self.depth:
+        elif self.depth and not (
+            Y.device.type == "cpu" and _host.run("morton", (Y, self.low, code), (self.depth, self.span))
+        ):
             cell = ((Y - self.low).double() / self.span * (1 << self.depth)).long().clamp_(0, (1 << self.depth) - 1)
             for bit in range(self.depth):
                 for c in range(dim):

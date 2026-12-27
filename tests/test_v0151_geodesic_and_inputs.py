@@ -1,6 +1,7 @@
 """Regression tests for v0.15.1 geodesic 2-hop boolean product and real-dtype input guards."""
 from __future__ import annotations
-import math, numpy as np, pytest, torch
+import math, numpy as np, pytest
+torch = pytest.importorskip("torch")
 from scipy import sparse
 from meridian import MERIDIAN
 from meridian._metrics import (

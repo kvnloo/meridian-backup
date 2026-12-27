@@ -49,6 +49,14 @@ backends = SimpleNamespace(
 contiguous_format = "C"
 
 
+def get_num_threads():
+    from .. import _host
+    if _host.available():
+        return _host.workers()
+    from numba import get_num_threads as count
+    return count()
+
+
 def get_float32_matmul_precision():
     return "highest"
 
@@ -444,8 +452,15 @@ def categorical_table(x, n):
 
 def multinomial(x, num_samples, replacement=False, *, generator=None):
     g = _generator(generator, x.device)
-    if x.ndim != 1 or not replacement or not x.is_cuda or x.dtype != float32 or num_samples <= 0:
+    if x.ndim != 1 or not replacement or x.dtype != float32 or num_samples <= 0:
         raise ValueError("Expected a with-replacement categorical vector")
+    if not x.is_cuda:
+        w = x.buffer
+        s = w.cumsum(dtype=np.float64)
+        if not len(s) or not np.isfinite(s[-1]) or s[-1] <= 0 or (w < 0).any():
+            raise ValueError("Invalid weights")
+        sample = g.uniform(num_samples, True)
+        return Matrix.host(np.searchsorted(s / s[-1], sample, side="right"))
     table = categorical_table(x, num_samples)
     return Matrix.wrap(g.choose(num_samples, table, len(x)), (num_samples,), int64)
 
@@ -470,6 +485,9 @@ exp = unary("exp")
 log = unary("log")
 log2 = unary("log2")
 log1p = unary("log1p")
+floor = unary("floor")
+cos = unary("cos")
+expm1 = unary("expm1")
 round = unary("round")
 rsqrt = unary("rsqrt")
 sinc = unary("sinc")
@@ -481,4 +499,7 @@ def nan_to_num(x, nan=0.0, posinf=None, neginf=None):
     info = np.finfo(x.dtype)
     hi = info.max if posinf is None else posinf
     lo = info.min if neginf is None else neginf
-    return where(x.isfinite(), x, where(x != x, nan, where(x < 0.0, lo, hi)))
+    # A choice between two bare Python scalars would round to float32
+    # even when the replacement is the most negative finite double.
+    limits = where(x < 0.0, x.new_full((), lo), hi)
+    return where(x.isfinite(), x, where(x != x, nan, limits))

@@ -93,6 +93,29 @@ class RealFFT:
         else:
             call(self.lib.cufftExecC2C, (x, y), _INVERSE if inverse else _FORWARD)
 
+    def volume(self, a, shape, *, inverse):
+        """One contiguous 3-D real field and its half spectrum on this stream."""
+        dev = self.state
+        rows, cols, depth = shape
+        if min(shape) < 1:
+            raise ValueError("Invalid FFT dimensions")
+        spec = (rows, cols, depth // 2 + 1)
+        if a.shape != (spec if inverse else shape) or a.dtype != (np.complex64 if inverse else np.float32):
+            raise ValueError("Incompatible 3-D FFT input")
+        out_shape = shape if inverse else spec
+        count = math.prod(out_shape)
+        out = dev.allocate(count * (4 if inverse else 8))
+        x = a.contiguous()
+        if inverse or x.data_ptr() % 8:
+            # Out-of-place C2R can modify the spectrum. The source may
+            # still be needed by another field on this stream.
+            x = x.clone()
+        pair = (_COMPLEX, _REAL) if inverse else (_REAL, _COMPLEX)
+        self._apply(x.data_ptr(), out.ptr, shape, 1, *pair)
+        if inverse:
+            dev.launch(_MATH, "normalise", (out, _Long(count), 1.0 / count), (count + 255) // 256)
+        return a.wrap(out, out_shape, np.float32 if inverse else np.complex64)
+
     def execute(self, a, rows, cols, *, inverse):
         dev = self.state
         batch = math.prod(a.shape[:-2])

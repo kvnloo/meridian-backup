@@ -1,6 +1,6 @@
 """Distances of rows and the products of a chart are read from the features where they lie: the numbers of the plain formula, whatever the layout, the width and the parts."""
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import _apart
 

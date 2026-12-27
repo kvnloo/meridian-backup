@@ -28,7 +28,8 @@ def test_cpu_warm_numba_cache_survives_consecutive_subprocesses(tmp_path):
 def test_possible_rejects_insufficient_main_memory_with_main_memory_reason_cpu():
     """CPU-runnable guard: possible_reason checks host main memory and reports 'main memory'."""
     from unittest import mock
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from meridian._stream import host_memory_need, possible, possible_reason
 
     need = host_memory_need(17_772_221, 50, k_local=15)

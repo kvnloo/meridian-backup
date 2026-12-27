@@ -83,7 +83,7 @@ def _classical_mds2(G: np.ndarray, m: np.ndarray, dev: xp.device | None = None) 
         row = D2 @ w_t
         mean = w_t @ row
     else:
-        from ._cpu import det_eigh as eigh, det_sum, mm_bt
+        from ._host.ops import det_eigh as eigh, det_sum, mm_bt
         row = mm_bt(D2, w_t.unsqueeze(0)).squeeze(1)
         mean = det_sum(w_t * row)
     B = -0.5 * (D2 - row.unsqueeze(1) - row.unsqueeze(0) + mean)
@@ -101,7 +101,7 @@ def _smacof(G: np.ndarray, W: np.ndarray, Z0: np.ndarray, steps: int = 80, dev: 
     L = xp.diag(W_t.sum(1)) - W_t
     host_tensor = not G_t.is_cuda and not xp.native()
     if host_tensor:
-        from ._cpu import det_eigh as eigh, mm_bt
+        from ._host.ops import det_eigh as eigh, mm_bt
     else:
         eigh = xp.linalg.eigh
     vals, vecs = eigh(L)
@@ -158,7 +158,7 @@ def _two_largest(A: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor]:
     A = A / trace.clamp_min(1e-300)[:, None, None]
     if B * n**3 < 3e7:                                                                   # then all eigenvalues take less time, on the host
         if A.device.type == "cpu" and not xp.native():
-            from ._cpu import det_eigvalsh_batch
+            from ._host.ops import det_eigvalsh_batch
             return det_eigvalsh_batch(A)[:, -2:].clamp_min(0.0), trace
         return xp.linalg.eigvalsh(A.cpu())[:, -2:].clamp_min(0.0).to(A.device), trace
 
@@ -199,7 +199,7 @@ def _two_largest(A: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor]:
         last, check = top, 2 * check
         H = (V.transpose(1, 2) @ AV).cpu()
         if A.device.type == "cpu" and not xp.native():
-            from ._cpu import det_eigvalsh_batch
+            from ._host.ops import det_eigvalsh_batch
             top = det_eigvalsh_batch(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
         else:
             top = xp.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
@@ -524,10 +524,11 @@ def _device_components(nb: xp.Tensor, patch: xp.Tensor, min_size: int, budget: i
     from scipy.sparse import csr_matrix
     N = len(nb)
     dev = nb.device
-    if (nb.is_cuda and nb.dtype == xp.int32 and nb.stride(1) == 1 and patch.dtype == xp.int64
+    from . import _host
+    if ((nb.is_cuda or _host.available()) and nb.dtype == xp.int32 and nb.stride(1) == 1 and patch.dtype == xp.int64
             and patch.is_contiguous() and 0 < N < 1 << 31 and nb.shape[1]):
         from ._graph_cuda import _mutual_components
-        root, u, v = _mutual_components(nb, patch, budget)
+        root, u, v = _mutual_components(nb if nb.is_cuda else nb.contiguous(), patch, budget)
     else:
         step = max(1, budget // nb.shape[1] ** 2)                                   # rows at once: the lists of all their neighbours are compared
         ends = []
@@ -570,6 +571,7 @@ def _device_components(nb: xp.Tensor, patch: xp.Tensor, min_size: int, budget: i
     return comp.cpu().numpy(), M, csr_matrix((count.double().cpu().numpy(), (key // M, key % M)), shape=(M, M))
 
 
+@xp.array_helper
 def compute_developable_macro_metric(
     centroids: xp.Tensor,
     assign: xp.Tensor,

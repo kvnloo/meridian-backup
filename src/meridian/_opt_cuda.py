@@ -53,6 +53,9 @@ def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=Fal
         return True
     dev = next(t.device for t in tensors if t is not None)
     if dev.type == "cpu":
+        from . import _host
+        if _host.run(name, tensors, scalars):
+            return True
         from ._kernels_cpu import run
         return run(name, tensors, scalars)
     driver = _get_driver()

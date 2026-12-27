@@ -25,6 +25,15 @@ from ._map_tree import MapTree, source
 from ._opt_cuda import _get_driver, _launch_ex
 
 _ROWS = 32             # of a chart, at most
+_WORK_BYTES = 1 << 28  # the existing product panel is at most a quarter GiB
+
+
+def _external(k, dim):
+    # Local arrays cover every map fitted with the fixed-size search block.
+    # For unbounded shapes, tile only the queries, never their neighbours.
+    return k > xp.SEARCH_WIDTH // 4 or dim not in (2, 3)
+
+
 _GAP = r"""
 __device__ __forceinline__ float gap2(const float* a, const float* b, const int dim) { float s = 0.f; for (int c = 0; c < dim; ++c) { const float e = a[c] - b[c]; s += e * e; } return s; }
 """
@@ -33,13 +42,29 @@ _CLIMB = _GAP + r"""
 // d: the distances to the k neighbours idx, inf where there is none; a copy must be at the distance 0. Rows from N on are new ones.
 extern "C" __global__ void climb(const float* __restrict__ Y, const float* __restrict__ radius2, const float* __restrict__ spacing,
     const float* __restrict__ listed, const long long* __restrict__ idx, const float* __restrict__ d, float* __restrict__ out, float* __restrict__ origin, float* __restrict__ copy, float* __restrict__ near,
+#ifdef WORKSPACE
+    unsigned char* __restrict__ workspace,
+#endif
     const int M, const int N, const int k, const int dim, const int steps, const int plain, const float width) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M) return;
     const double half = 0.5 * sqrt((double)width);
+#ifdef WORKSPACE
+    // Per neighbour: one pointer, one double, and three floats. Round
+    // each record of k neighbours up to the next double for alignment.
+    const long long words = (7LL * k + 1) / 2 + 2LL * dim;
+    const float** P = reinterpret_cast<const float**>(workspace + i * words * 8);
+    double* value = reinterpret_cast<double*>(P + k);
+    double* y = value + k;
+    double* z = y + dim;
+    float* w = reinterpret_cast<float*>(z + dim);
+    float* r2 = w + k;
+    float* apart = r2 + k;
+#else
     const float* P[K];
     float w[K], r2[K], apart[K];
     double value[K], y[DIM], z[DIM];
+#endif
     int n = 0, first = 0;                                           // neighbours at a finite distance; if there is none, all count alike
     for (int a = 0; a < k; ++a) n += isfinite(d[(long long)i * k + a]);
     const bool blind = n == 0;
@@ -182,17 +207,34 @@ extern "C" __global__ void chart(const float* __restrict__ products, const float
 
 
 def _source(name: bytes, k: int, dim: int) -> str:
-    return f"#define K {capacity(k)}\n#define DIM {dim}\n" + {b"climb": _CLIMB, b"chart": _CHART}[name]
+    if name == b"chart":
+        return f"#define K {capacity(k)}\n" + _CHART  # dim is a kernel argument
+    if _external(k, dim):
+        return "#define WORKSPACE\n" + _CLIMB
+    return f"#define K {capacity(k)}\n#define DIM {dim}\n" + _CLIMB
 
 
 def kernel_sources(N: int, k: int, dim: int = 2) -> list[str]:
     """Source of the CUDA kernels that place rows on a finished map of N rows."""
     rows = max(1, min(2 * k, _ROWS, N))
-    return [_source(b"chart", rows, dim), _source(b"climb", k, dim), source(dim), _DISTANCES, products_source(rows)]
+    tree = [source(dim)] if dim in (2, 3) else []
+    return [_source(b"chart", rows, dim), _source(b"climb", k, dim), *tree, _DISTANCES, products_source(rows)]
 
 
 def _run(name: bytes, k: int, dim: int, tensors: tuple, scalars: tuple) -> None:
-    if _launch_ex(_source(name, k, dim), name, tensors, scalars, (scalars[0] + 127) // 128, 128):
+    code = _source(name, k, dim)
+    if name == b"climb" and _external(k, dim) and tensors[0].is_cuda and _get_driver() is not None:
+        stride = 8 * ((7 * k + 1) // 2 + 2 * dim)
+        step = max(1, _WORK_BYTES // stride)
+        work = xp.empty((min(scalars[0], step), stride), device=tensors[0].device, dtype=xp.uint8)
+        for a in range(0, scalars[0], step):
+            m = min(step, scalars[0] - a)
+            rows = tuple(t[a:a + m] for t in tensors[4:])
+            if not _launch_ex(code, name, (*tensors[:4], *rows, work), (m, *scalars[1:]), (m + 127) // 128, 128):
+                break
+        else:
+            return
+    elif _launch_ex(code, name, tensors, scalars, (scalars[0] + 127) // 128, 128):
         return
     from ._kernels_cpu import run                                                        # a GPU without its bindings
     host = [None if t is None else t.cpu().contiguous() for t in tensors]
@@ -247,7 +289,7 @@ class FinishedMap:
             other[:, -1] &= ~other.all(1)
             ids = ids[other].view(M, rows)
         slope = Y.new_empty((M, dim, dim)) if gram else None
-        step = (1 << 26) // (rows * (rows + 1))                                          # products take a quarter of a gigabyte
+        step = max(1, _WORK_BYTES // (4 * rows * (rows + 1)))                       # one complete set of products per query
         for a in range(0, M, step):
             s = slice(a, a + step)
             ids_s = ids[s].contiguous()

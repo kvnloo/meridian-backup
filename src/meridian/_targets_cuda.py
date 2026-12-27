@@ -181,7 +181,9 @@ class PatchTargets:
         self.pool = X.pool if isinstance(X, Rows) else None
         self.N, self.L, self.b2, self.root = len(X), int(L), float(b2), 1.0
         self.is_cuda = X.device.type == "cuda"
-        step = max(1, block // self.L)
+        # The host loops over the selected component columns in cache-sized
+        # tiles. The device uses its own launch-sized blocks.
+        step = max(1, (block if self.is_cuda else min(block, 1 << 20)) // self.L)
         self.sums = None if self.is_cuda else xp.empty((self.N, 4), device=X.device)
         dist, q = self._input_distances(X, lm_idx, B_vals, float(w_iso), D_init, alpha_pt, step)
         self.levels = [self._encode(dist, q, lv, step) for lv in levels if lv["n_comp"] > 0]
@@ -199,16 +201,16 @@ class PatchTargets:
         mu = z.float().mean(0, keepdim=True)
         zc = (z.float() - mu).contiguous()
         z2 = zc.square().sum(1) + v.float()
-        _addmm = _mm = None
+        _distance = _mm = None
         if not self.is_cuda:
-            from ._cpu import addmm_bt as _addmm, mm_bt as _mm
+            from ._host.ops import center_distances as _distance, mm_bt as _mm
 
         def radius(x):
             if xp.native() and x.is_cuda and x.dtype == xp.float32:
                 from ._native.products import center_distances
                 return center_distances(x, zc, x.square().sum(1), z2, kind="target")
-            if _addmm is not None:
-                return _addmm(z2, x, zc, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
+            if _distance is not None:
+                return _distance(x, zc, z2, root=True)
             return xp.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
 
         if D_init is None or alpha_pt is None:
@@ -298,93 +300,16 @@ class PatchTargets:
                     "member": member.to(xp.int32), "q": qn.float().contiguous(), "decode": decode, "weight": weight,
                     "n_row": n1, "nc": nc, "fit": xp.zeros((nc, 3), device=dev), "fresh": False}
 
-        def blocks():
-            for a in range(0, N, step):
-                c = row[a:a + step].long()
-                ok = (patch[None] == c[:, None]) & (c >= 0)[:, None]
-                yield a, c.clamp_min(0), ok
-
-        def total(c, x):
-            return xp.zeros(nc, device=dev, dtype=f64).index_add_(0, c, x.double().sum(1))
-        qf = qn.float()[None]
-        lo = xp.full((nc,), float("inf"), device=dev)
-        hi = xp.zeros(nc, device=dev)
-        for a, c, ok in blocks():
-            A, _ = dist(a)
-            lo.scatter_reduce_(0, c, xp.where(ok, A, xp.full_like(A, float("inf"))).amin(1), "amin")
-            hi.scatter_reduce_(0, c, xp.where(ok, A, xp.zeros_like(A)).amax(1), "amax")
-        lo = xp.where(used, lo, xp.zeros_like(lo))
-        scale = _WARP / (hi - lo).clamp_min(1e-12)
-
-        def warp(A, c):
-            return xp.log1p((A - lo[c][:, None]).clamp_min_(0.0) * scale[c][:, None]).mul_((_BINS - 1) / math.log1p(_WARP))
-        H = xp.zeros(nc * _BINS, device=dev, dtype=f64)
-        m1, m2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
-        for a, c, ok in blocks():
-            A, _ = dist(a)
-            w = qf * ok
-            m1 += total(c, w * A.sqrt())
-            m2 += total(c, w * A)
-            H.index_add_(0, (c[:, None] * _BINS + warp(A, c).long().clamp_(0, _BINS - 1)).reshape(-1), w.reshape(-1).double())
-        n1 = n_row.clamp_min(1.0)
-        m1 /= n1
-        sd_root = (m2 / n1 - m1 * m1).clamp_min(0.0).sqrt()
-        H = H.view(nc, _BINS) / n1[:, None]
-        below = H.cumsum(1) - H
-        sd_rank = (H * ((below - 0.5) * (below - 0.5 + H) + H * H / 3.0)).sum(1).clamp_min(0.0).sqrt()
-
-        def inv(sd):
-            return xp.where(sd > 1e-9, 1.0 / sd.clamp_min(1e-9), xp.zeros_like(sd)).float()
-        i_root, i_rank, m1f, belowf, Hf = inv(sd_root), inv(sd_rank), m1.float(), below.float().view(-1), H.float().view(-1)
-
-        def target(a, c):
-            A, h = dist(a)
-            u = warp(A, c)
-            b = u.long().clamp_(0, _BINS - 1)
-            f = c[:, None] * _BINS + b
-            rank = (belowf[f] + Hf[f] * (u - b).clamp_(0.0, 1.0) - 0.5) * i_rank[c][:, None]
-            return (1.0 - h) * (A.sqrt() - m1f[c][:, None]) * i_root[c][:, None] + h * rank
-        t1, t2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
-        t_lo, t_hi = xp.full((nc,), float("inf"), device=dev), xp.full((nc,), -float("inf"), device=dev)
-        for a, c, ok in blocks():
-            T = target(a, c)
-            t_lo.scatter_reduce_(0, c, xp.where(ok, T, t_lo.new_tensor(float("inf"))).amin(1), "amin")
-            t_hi.scatter_reduce_(0, c, xp.where(ok, T, t_hi.new_tensor(-float("inf"))).amax(1), "amax")
-            T = xp.where(ok, T, T.new_zeros(()))
-            t1 += total(c, qf * T)
-            t2 += total(c, qf * T * T)
-        t_lo, t_hi = xp.where(used, t_lo, xp.zeros_like(t_lo)), xp.where(used, t_hi, xp.zeros_like(t_hi))
-        width = (t_hi - t_lo).clamp_min(1e-12) / 255.0
-        size = xp.bincount(patch[on], minlength=nc)
-        first = xp.zeros(nc + 1, device=dev, dtype=xp.int64)
-        first[1:] = size.cumsum(0)
-        member = on.nonzero().squeeze(1)
-        member = member[patch[member].argsort(stable=True)]
-        slot = xp.zeros(L, device=dev, dtype=xp.int64)
-        slot[member] = xp.arange(len(member), device=dev) - first[patch[member].long()]
-        per_row = xp.zeros((N + 255) // 256 * 256, device=dev, dtype=xp.int32)
-        per_row[:N] = xp.where(row >= 0, size[row.clamp_min(0).long()], 0)
-        per_block = per_row.view(-1, 256).amax(1).long() * 256
-        base = per_block.cumsum(0) - per_block
-        code = xp.zeros(int(per_block.sum()), device=dev, dtype=xp.uint8)
-        for a, c, ok in blocks():
-            u = ((target(a, c) - t_lo[c][:, None]) / width[c][:, None]).round_().clamp_(0, 255).to(xp.uint8)
-            i, l = ok.nonzero(as_tuple=True)
-            r = i + a
-            code[base[r // 256] + 256 * slot[l] + r % 256] = u[i, l]
-        t1 /= n1
-        i_T = inv((t2 / n1 - t1 * t1).clamp_min(0.0).sqrt()).double()
-        decode = xp.stack([(t_lo - t1) * i_T, width * i_T], 1).float().contiguous()
-        weight = xp.ones(N, device=dev) if lv["pt_w"] is None else lv["pt_w"].reshape(-1).contiguous()
-        return {"code": code, "base": base, "row": row.contiguous(), "first": first.to(xp.int32), "member": member.to(xp.int32),
-                "q": qn.float().contiguous(), "decode": decode, "weight": weight, "n_row": n1, "nc": nc,
-                "fit": xp.zeros((nc, 3), device=dev), "fresh": False}
+        from ._targets_cpu import encode
+        return encode(dist, step, row, patch, qn, n_row, used, lv["pt_w"], _BINS, _WARP)
 
     @xp.no_grad()
     def __call__(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, out: xp.Tensor) -> xp.Tensor:
         for lv in self.levels:
             if not lv["fresh"]:
-                self._pass(lv, Y, Z, var, xp.empty_like(out))
+                # The first pass estimates the regression and discards
+                # the forces. Its accumulator still needs a defined value.
+                self._pass(lv, Y, Z, var, out.zero_())
         out.zero_()
         for lv in self.levels:
             self._pass(lv, Y, Z, var, out, self.root)
@@ -416,7 +341,13 @@ class PatchTargets:
             args = A, steps, own, rank, Z, var, *self._table(lv), out
             if not _launch_ex(source, b"changes", args,
                               (self.N, len(row), pieces, self.b2, self.root), (self.N + 255) // 256, 256, fast_math=True):
-                raise RuntimeError("CUDA kernel launch failed")
+                if self.is_cuda:
+                    raise RuntimeError("CUDA kernel launch failed")
+                # A strided argument cannot enter the compiled batch. Form
+                # each translated position and evaluate the same energies.
+                for t in range(offers):
+                    out[t] = self.change(A, A + steps[t, own], row, Z, var)
+                break
         return out
 
     def _pass(self, lv, Y, Z, var, out, root: float = 1.0) -> None:

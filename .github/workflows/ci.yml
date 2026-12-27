@@ -13,7 +13,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      matrix:
+        compiled: ['0', '1']
     env:
+      MERIDIAN_BUILD_HOST: ${{ matrix.compiled }}
       OMP_NUM_THREADS: '4'
       OPENBLAS_NUM_THREADS: '4'
     steps:
@@ -24,12 +28,21 @@ jobs:
       - name: Build distribution and check metadata
         run: |
           python -m pip install --upgrade pip build twine
-          python -m build
+          python -W error -m build
           twine check --strict dist/*
-      - name: Install package and test dependencies
+      - name: Install package and test dependencies (PyTorch-free)
+        run: |
+          python -m pip install ".[dev]"
+          # A few tests launch interpreters with src/ on their import path.
+          if [ "$MERIDIAN_BUILD_HOST" = 1 ]; then
+            python -m pip install 'setuptools>=77'
+            python setup.py build_ext --inplace
+          fi
+          python -c 'import os, sys; from meridian import _host; assert _host.available() == bool(int(os.environ["MERIDIAN_BUILD_HOST"])); assert "torch" not in sys.modules'
+      - name: Run torch-free pytest
+        run: |
+          pytest -v tests
+      - name: Run full suite with optional PyTorch test fixtures
         run: |
           python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
-          python -m pip install ".[dev]"
-      - name: Run pytest
-        run: |
           pytest -v

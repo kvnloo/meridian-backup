@@ -1,7 +1,7 @@
 """Tests for v0.16.0 entropy-preserving SNN cosine affinity rescaling."""
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 from scipy.spatial.distance import pdist, squareform
 from sklearn.metrics import roc_auc_score
 

@@ -1,7 +1,7 @@
 import pickle
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian._atlas import fit_atlas_sinkhorn_gamma
@@ -205,8 +205,8 @@ def test_transform_duplicate_ref_row_permutation_symmetry(metric, shift):
         X = np.vstack([base, base, X_bg]).astype(np.float32)
         m = MERIDIAN(device="cpu", n_neighbors=10, metric=metric, n_epochs=20, seed=0)._fit_reference(X, atlas=False)           # its reference may hold equal rows
         Y_a = m._Y_ref.clone()
-        Y_a[0] = torch.tensor([10.0, 0.0], dtype=Y_a.dtype)
-        Y_a[1] = torch.tensor([-10.0, 0.0], dtype=Y_a.dtype)
+        Y_a[0] = Y_a.new_tensor([10.0, 0.0])
+        Y_a[1] = Y_a.new_tensor([-10.0, 0.0])
         Y_b = Y_a.clone()
         Y_b[0], Y_b[1] = Y_a[1].clone(), Y_a[0].clone()
         m._Y_ref = Y_a
@@ -353,8 +353,8 @@ def test_transform_sparse_zero_col0_duplicates_direct_and_atlas(metric, use_atla
         q_row = X[:1]
 
     Y_a = m._Y_ref.clone()
-    Y_a[0] = torch.tensor([10.0, 0.0], dtype=Y_a.dtype)
-    Y_a[1] = torch.tensor([-10.0, 0.0], dtype=Y_a.dtype)
+    Y_a[0] = Y_a.new_tensor([10.0, 0.0])
+    Y_a[1] = Y_a.new_tensor([-10.0, 0.0])
     Y_b = Y_a.clone()
     Y_b[0], Y_b[1] = Y_a[1].clone(), Y_a[0].clone()
     m._Y_ref = Y_a

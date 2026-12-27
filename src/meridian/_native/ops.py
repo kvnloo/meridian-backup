@@ -60,6 +60,7 @@ _FUNCTIONS = {
     "cos": np.cos,
     "erfc": np.vectorize(math.erfc, otypes=[np.float64]),
     "exp": np.exp,
+    "expm1": np.expm1,
     "log": np.log,
     "log1p": np.log1p,
     "sqrt": np.sqrt,
@@ -86,7 +87,57 @@ _FUNCTIONS = {
 }
 
 
+_F4 = np.dtype("f4")
+_BOOL = np.dtype("?")
+
+
 def calculate(op, *args, out=None, extra=1.0):
+    n_args = len(args)
+    if n_args == 1:
+        a = args[0]
+        if type(a) is View and a.gpu is not None:
+            mode = _F4 if (op in _FLOAT and a.dtype.kind not in "fc") else a.dtype
+            dtype = _BOOL if op in _COMP else mode
+            if out is None:
+                out = a.new_empty(a.shape, dtype=dtype)
+            elif a.shape != out.shape:
+                raise ValueError(f"Expected result {a.shape}, got {out.shape}")
+            elif out.gpu is not a.gpu:
+                raise ValueError("All inputs must be on the same card")
+            elif a.buffer is out.buffer and (a.offset != out.offset or a.strides != out.strides):
+                a = a.clone()
+            return elements(out.gpu, out, op, a, mode=mode, extra=extra)
+    elif n_args == 2:
+        a, b = args
+        ta, tb = type(a), type(b)
+        if ta is View and a.gpu is not None:
+            if (tb is float or tb is int) and a.dtype.kind == "f":
+                mode = a.dtype
+                dtype = _BOOL if op in _COMP else mode
+                if out is None:
+                    out = a.new_empty(a.shape, dtype=dtype)
+                elif a.shape != out.shape:
+                    raise ValueError(f"Expected result {a.shape}, got {out.shape}")
+                elif out.gpu is not a.gpu:
+                    raise ValueError("All inputs must be on the same card")
+                elif a.buffer is out.buffer and (a.offset != out.offset or a.strides != out.strides):
+                    a = a.clone()
+                return elements(out.gpu, out, op, a, b, mode=mode, extra=extra)
+            if tb is View and b.gpu is a.gpu and a.dtype == b.dtype and a.shape == b.shape:
+                mode = _F4 if (op in _FLOAT and a.dtype.kind not in "fc") else a.dtype
+                dtype = _BOOL if op in _COMP else mode
+                if out is None:
+                    out = a.new_empty(a.shape, dtype=dtype)
+                elif a.shape != out.shape:
+                    raise ValueError(f"Expected result {a.shape}, got {out.shape}")
+                elif out.gpu is not a.gpu:
+                    raise ValueError("All inputs must be on the same card")
+                else:
+                    if a.buffer is out.buffer and (a.offset != out.offset or a.strides != out.strides):
+                        a = a.clone()
+                    if b.buffer is out.buffer and (b.offset != out.offset or b.strides != out.strides):
+                        b = b.clone()
+                return elements(out.gpu, out, op, a, b, mode=mode, extra=extra)
     values = [a for a in args if isinstance(a, View)]
     ref = out if out is not None else next((a for a in values if a.is_cuda), values[0])
     mode = promote(*(args[1:] if op == "where" else args))
@@ -94,11 +145,11 @@ def calculate(op, *args, out=None, extra=1.0):
         mode = np.dtype("f4")
     dtype = np.dtype("?") if op in _COMP else mode
     shape = np.broadcast_shapes(*(a.shape for a in values))
-    if out is None:
-        out = ref.new_empty(shape, dtype=dtype)
-    elif shape != out.shape:
+    if out is not None and shape != out.shape:
         raise ValueError(f"Expected result {shape}, got {out.shape}")
-    if out.is_cuda:
+    if ref.is_cuda:
+        if out is None:
+            out = ref.new_empty(shape, dtype=dtype)
         amended = []
         for v in args:
             if isinstance(v, View):
@@ -127,7 +178,15 @@ def calculate(op, *args, out=None, extra=1.0):
         else:
             if op in ("add", "sub") and extra != 1:
                 vals[1] = vals[1] * extra
-            result = _FUNCTIONS[op](*vals)
+            fn = _FUNCTIONS[op]
+            # Ufunc output arguments handle overlapping views and avoid an
+            # extra full operand for every in-place update of a field.
+            if out is not None and isinstance(fn, np.ufunc):
+                fn(*vals, out=out.buffer, casting="unsafe")
+                return out
+            result = fn(*vals)
+    if out is None:
+        return ref.host(np.asarray(result, dtype=dtype, order="C"))
     np.copyto(out.buffer, np.asarray(result), casting="unsafe")
     return out
 

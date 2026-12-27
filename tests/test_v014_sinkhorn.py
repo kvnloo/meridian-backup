@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian._atlas import fit_atlas_sinkhorn_dual

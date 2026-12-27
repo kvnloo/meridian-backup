@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
-from .numeric import _HEADER, describe, types
+import ctypes as _ct
+from .numeric import _HEADER, _TYPE_IDX, describe, types
 
 _NAMES = (
     "copy add sub mul div pow clamp maximum minimum where eq ne ge le gt lt "
@@ -98,20 +99,26 @@ extern "C" __global__ void elements(Grid g,Ref d,Ref a,Ref b,Ref c,int op,int mo
 )
 
 
-def elements(dev, out, name, a, b=0, c=0, *, mode=None, extra=1.0):
-    import ctypes as ct
+_D_ONE = _ct.c_double(1.0)
 
+
+def elements(dev, out, name, a, b=0, c=0, *, mode=None, extra=1.0):
     if mode is None:
         mode = out.dtype
-    if mode == np.complex64 and (
-        name not in ("mul", "add", "sub", "copy", "where") or out.dtype != np.complex64
+    else:
+        mode = np.dtype(mode) if type(mode) is not np.dtype else mode
+    if mode.kind == "c" and (
+        name not in ("mul", "add", "sub", "copy", "where") or out.dtype.kind != "c"
     ):
         raise TypeError("Unsupported complex operation")
     args = describe(out.shape, out, a, b, c)
+    args.append(OPS[name])
+    args.append(_TYPE_IDX[mode])
+    args.append(_D_ONE if extra == 1.0 else _ct.c_double(extra))
     dev.launch(
         _ELEMENT,
         "elements",
-        (*args, OPS[name], types.index(np.dtype(mode)), ct.c_double(extra)),
-        (args[0].n + 255) // 256,
+        args,
+        (args[0].n + 255) >> 8,
     )
     return out

@@ -5,7 +5,8 @@ import copy
 import inspect
 import math
 import numpy as np
-import torch
+import pytest
+torch = pytest.importorskip("torch")
 from sklearn.datasets import load_digits, make_swiss_roll
 from sklearn.neighbors import NearestNeighbors
 

@@ -33,7 +33,8 @@ def test_selective_parent_splitting_keeps_mixed_sheet_plus_cloud_compact():
 
 def test_centroid_1d_deficit_handles_1d_features_cpu_and_cuda():
     """Regression test: D_x == 1 must return 1.0 cleanly on both CPU and CUDA without IndexError."""
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from scipy.sparse import csr_matrix
     from meridian.geodesic import _centroid_1d_deficit
 
@@ -49,7 +50,8 @@ def test_centroid_1d_deficit_handles_1d_features_cpu_and_cuda():
 
 
 def test_centroid_1d_deficit_cuda_f32_f64_parity():
-    import pytest, torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from scipy.sparse import csr_matrix
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")

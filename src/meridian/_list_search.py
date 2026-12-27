@@ -516,9 +516,14 @@ def _products(X, Q, tab, ends, k, source, ids, x2_cache=None):
 
     m, w = tab.shape
     d = X.shape[1]
-    # The driver uses a shared integer screen for dense batches. Do
-    # not build a separate float product per list for a sparse tail.
-    if (xp.native() or k > 256 or tab.numel() > (1 << 23) or not _strict_fp32_matmul(True)
+    # The driver uses a shared integer screen for dense batches up to D<=1024.
+    # For wide features (padded > 1024), use optional cuBLAS matrix products when available.
+    if xp.native():
+        from ._native import runtime as _rt
+        padded = (d + 63) // 64 * 64
+        if 128 * padded <= 1 << 17 or not _rt.has_cublas():
+            return None
+    if (k > 256 or tab.numel() > (1 << 23) or not _strict_fp32_matmul(True)
             or (d + 6) * xp.finfo(xp.float32).eps >= 1):
         return None
     # At most one matrix as large as the input, never above 512 MiB; scale the

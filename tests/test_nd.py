@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 from scipy import sparse
 from scipy.linalg import orthogonal_procrustes
 from scipy.spatial.distance import cdist
 from sklearn.metrics import roc_auc_score
 from sklearn.neighbors import kneighbors_graph
-import torch
+import pytest
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN, embed_anndata
 from meridian._charts import _graph, _optimize

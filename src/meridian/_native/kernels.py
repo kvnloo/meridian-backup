@@ -1,9 +1,11 @@
-"""The finite set of CUDA units for a 2D map and all later fits or calls.
+"""CUDA units for the embedding optimizer and placement kernels.
 
 Compile before retaining a context on this thread. Array sizes enter
 as arguments, not source. Build the warp-sized storage tiles
 for the rank and placement kernels up to the search block limit.
 """
+
+from functools import lru_cache
 
 from .order import _ORDER, _SCAN
 from .products import _MATH
@@ -16,7 +18,7 @@ from .sampling import _DRAWS
 from .select import _LOOKUP
 
 
-def units():
+def startup_units():
     from .. import _opt_cuda as opt
     from .. import _cuda, _charts_cuda, _graph_cuda
 
@@ -39,6 +41,11 @@ def units():
     for src in (
         opt._EXACT_CAUCHY_2D_SRC,
         opt._CSR_ATT_2D_SRC,
+        opt._CSR_ATT_3D_SRC,
+        opt._CIC_SCATTER_3D_SRC,
+        opt._CIC_GATHER_3D_SRC,
+        opt._LMC_STATS_3D_SRC,
+        opt._LMC_GRAD_BAL_3D_SRC,
         opt._JACOBS_STEP_SRC,
         opt._BARY_MOM_SRC,
         opt._POP_GRAD_COL_SRC,
@@ -111,6 +118,42 @@ def units():
         yield near._merge_source(k), False
     for s in (8, 16, 32):
         yield far._pick_source(s), False
+
+
+def units():
+    """Complete wheel image, including less common map and query shapes.
+
+    Keep the chart specializations off the startup path. On a source install
+    these are compiled only when needed. On a wheel the same lookup loads
+    the matching image; the CUDA compiler need not even be installed.
+    """
+    yield from startup_units()
+    from .. import _opt_cuda, _charts_cuda, _place, _cuda, _far_links, _arrays
+
+    yield _opt_cuda._CSR_ATT_CAUCHY_P3M_3D_SRC, True
+    yield _far_links._SRC, False
+    yield _charts_cuda._SOURCE_3D, True
+    for dim in _charts_cuda.ND_WIDTHS:
+        yield _charts_cuda.nd_source(dim), True
+    last = _cuda.capacity(_arrays.SEARCH_WIDTH // 4)
+    for width in range(_cuda.WARP, last + 1, _cuda.WARP):
+        for src in _place.kernel_sources(width, width, 3):
+            yield src, False
+    yield _place._source(b"climb", last + 1, 2), False
+
+
+@lru_cache(None)
+def complete(arch):
+    """Check the archive directory once, without loading the GPU images."""
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    path = Path(__file__).with_name(f"sm_{int(arch)}.zip")
+    if not path.is_file():
+        return False
+    with ZipFile(path) as archive:
+        names = set(archive.namelist())
+    return all(binary_name(arch, unit) in names for unit in units())
 
 
 def binary_name(arch, entry):

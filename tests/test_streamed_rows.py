@@ -1,7 +1,7 @@
 """Full-row fits beyond the in-memory graph estimate, including error paths."""
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 

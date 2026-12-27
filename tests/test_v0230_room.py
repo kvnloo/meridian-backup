@@ -1,7 +1,7 @@
 """The end of a fit keeps the room of every place and any two rows apart: those of tight groups are not drawn on top of each other."""
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN, _ranks
 from meridian._map_tree import MapTree

@@ -246,7 +246,8 @@ def test_uncapped_start_sep20_novel_type_retention_and_purity():
 
 def test_capacitated_min_mass_affinity_bounds_cross_boundary_force_ratio():
     """calibrate_hybrid_affinities weights edges by min(m_i, m_j) so heavy majority atoms never overwhelm light rare atoms."""
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from meridian.primitives import calibrate_hybrid_affinities
     rng = np.random.default_rng(99)
     # 120 majority points (mass=25) adjacent to 12 rare points (mass=1)
@@ -357,7 +358,8 @@ def test_capped_start_composition_shift_no_cluster_split():
 
 def test_local_anchor_warp_equivariance_and_3d():
     """_local_anchor_warp is shift/scale/rotation equivariant (< 1e-4) in 2-D and 3-D and handles small anchor counts."""
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from meridian._incremental import _local_anchor_warp
     dev = torch.device("cpu")
     rng = np.random.default_rng(77)

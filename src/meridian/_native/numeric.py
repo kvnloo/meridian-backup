@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import ctypes as ct
 import math
+import struct
 import numpy as np
 
 I = ct.c_longlong
 A = I * 8
+_ZERO_STEP = A()
+_PACK_F64 = struct.Struct("<d").pack
+_UNPACK_I64 = struct.Struct("<q").unpack
 
 
 class Grid(ct.Structure):
@@ -19,26 +23,35 @@ class Ref(ct.Structure):
 
 
 types = tuple(map(np.dtype, ("?", "u1", "i1", "i2", "i4", "i8", "f2", "f4", "f8", "c8")))
+_TYPE_IDX = {d: i for i, d in enumerate(types)}
 
 
 def ref(x, strides=()):
+    if hasattr(x, "_address"):
+        if x.gpu is None:
+            raise ValueError("Expected device storage, not a host view")
+        return Ref(x._address, 0, strides if type(strides) is A else A(*strides), _TYPE_IDX[x.dtype])
     if hasattr(x, "data_ptr"):
         if not x.is_cuda:
             raise ValueError("Expected device storage, not a host view")
-        return Ref(x.data_ptr(), 0, strides if type(strides) is A else A(*strides), types.index(x.dtype))
+        return Ref(x.data_ptr(), 0, strides if type(strides) is A else A(*strides), _TYPE_IDX[x.dtype])
+    t = type(x)
+    if t is float:
+        return Ref(None, _UNPACK_I64(_PACK_F64(x))[0], _ZERO_STEP, 8)
+    if t is int:
+        return Ref(None, ct.c_int64(x).value, _ZERO_STEP, 5)
+    if t is bool:
+        return Ref(None, 1 if x else 0, _ZERO_STEP, 0)
     if isinstance(x, (bool, np.bool_)):
-        d = types[0]
-    elif isinstance(x, (int, np.integer)):
-        d = types[5]
-        x = ct.c_int64(int(x)).value
-    elif isinstance(x, (float, np.floating)):
-        d = types[8]
-    elif isinstance(x, (complex, np.complexfloating)):
-        d = types[9]
-    else:
-        raise TypeError(type(x))
-    bits = int.from_bytes(np.asarray(x, dtype=d).tobytes(), "little")
-    return Ref(None, bits, A(), types.index(d))
+        return Ref(None, 1 if bool(x) else 0, _ZERO_STEP, 0)
+    if isinstance(x, (int, np.integer)):
+        return Ref(None, ct.c_int64(int(x)).value, _ZERO_STEP, 5)
+    if isinstance(x, (float, np.floating)):
+        return Ref(None, _UNPACK_I64(_PACK_F64(float(x)))[0], _ZERO_STEP, 8)
+    if isinstance(x, (complex, np.complexfloating)):
+        bits = int.from_bytes(np.asarray(x, dtype=types[9]).tobytes(), "little")
+        return Ref(None, bits, _ZERO_STEP, 9)
+    raise TypeError(t)
 
 
 def broadcast(shape, x):

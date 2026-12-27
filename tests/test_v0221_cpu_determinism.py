@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian._cpu import addmm_bt, det_eigh, det_eigvalsh_batch, det_pinv_sym, det_solve, mm_bt
 

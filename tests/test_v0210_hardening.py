@@ -3,7 +3,7 @@ import pickle
 import warnings
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 

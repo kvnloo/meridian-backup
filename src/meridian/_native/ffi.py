@@ -112,6 +112,7 @@ cuModuleLoadData = _bind("cuModuleLoadData", P, out=(P,))
 cuModuleGetFunction = _bind("cuModuleGetFunction", P, ct.c_char_p, out=(P,))
 cuModuleUnload = _bind("cuModuleUnload", P)
 cuLaunchKernel = _bind("cuLaunchKernel", P, U, U, U, U, U, U, U, P, P, P)
+_raw_cuLaunchKernel = getattr(lib, "cuLaunchKernel", None) if lib is not None else None
 cuFuncSetAttribute = _bind("cuFuncSetAttribute", P, I, I)
 
 # A steady 2D step can be captured on the private non-blocking stream.

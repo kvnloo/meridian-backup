@@ -32,7 +32,7 @@ def _assign_to_centroids(X_t: xp.Tensor, centroids: xp.Tensor) -> xp.Tensor:
     with xp.no_grad():
         _mm = None
         if X_t.device.type == "cpu":
-            from ._cpu import mm_bt as _mm
+            from ._host.ops import mm_bt as _mm
         for i in range(0, len(X_t), bs):
             xb = X_t[i:i + bs]
             if _mm is None:
@@ -65,7 +65,7 @@ def _refresh_atlas_auxiliary(model, dev: xp.device) -> None:
         if Z_final.is_cuda:
             zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
         else:
-            from ._cpu import mm_bt
+            from ._host.ops import mm_bt
             zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
         if (zd > 1e-6).any():
             model._R0 = float(xp.median(zd[zd > 1e-6]).item())
@@ -515,8 +515,8 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
         dev = model._query_device(n_queries=len(x_slice_np))
         try:
             x_cpu, y, ood, lists = _run_chunk(x_slice_np, y_init_np, dev)
-        except xp.cuda.OutOfMemoryError:
-            if dev.type != "cuda":
+        except Exception as exc:
+            if not xp.allocation_error(exc) or dev.type != "cuda":
                 raise
             model._dev_cache = None
             xp.cuda.empty_cache()
@@ -546,8 +546,8 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
     aux_dev = model._query_device()
     try:
         _refresh_atlas_auxiliary(model, aux_dev)
-    except xp.cuda.OutOfMemoryError:
-        if aux_dev.type != "cuda":
+    except Exception as exc:
+        if not xp.allocation_error(exc) or aux_dev.type != "cuda":
             raise
         model._dev_cache = None
         xp.cuda.empty_cache()
@@ -897,7 +897,7 @@ def _warm_relax_reference(
             if is_cuda:
                 dots_m = macro_centroids @ macro_centroids.T
             else:
-                from ._cpu import mm_bt
+                from ._host.ops import mm_bt
                 dots_m = mm_bt(macro_centroids, macro_centroids)
             D_macro = xp.sqrt(xp.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * dots_m, min=0.0))
             D_macro.fill_diagonal_(0.0)
@@ -921,9 +921,9 @@ def _warm_relax_reference(
         # Zero-constant exact 1-D Cauchy KL equilibrium scale s* = argmin_{s<=1} KL(P || Q(s*Y)):
         # converts an oversized map of every row (std ~ sqrt(N_old)) handed into a capped atlas update
         # to the M-atom Cauchy stationary radius, leaving direct-start and landmark fits untouched.
-        _dsum = (lambda t: t.sum()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
-        _dmean = (lambda t: t.mean()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
-        _dstd = (lambda t: t.std()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_std"]).det_std
+        _dsum = (lambda t: t.sum()) if dev.type == "cuda" else __import__("meridian._host.ops", fromlist=["det_sum"]).det_sum
+        _dmean = (lambda t: t.mean()) if dev.type == "cuda" else __import__("meridian._host.ops", fromlist=["det_mean"]).det_mean
+        _dstd = (lambda t: t.std()) if dev.type == "cuda" else __import__("meridian._host.ops", fromlist=["det_std"]).det_std
         if atlas and from_every_row and N >= 8 and edge_src.numel() > 0:
             d2_e = (Y[edge_src] - Y[edge_dst]).square().sum(dim=1).double()
             w_e = edge_w.double()
@@ -1020,7 +1020,7 @@ def _warm_relax_reference(
                     B_tgt = ((B_tgt - _dmean(B_tgt)) / _dstd(B_tgt).clamp_min(1e-6)).contiguous()
 
 
-            _ps = (lambda t: t.sum()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+            _ps = (lambda t: t.sum()) if dev.type == "cuda" else __import__("meridian._host.ops", fromlist=["det_sum"]).det_sum
             m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
             W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - xp.eye(M_macro, device=dev, dtype=xp.float32)) * finite_macro.to(xp.float32)
             w_p_sum = _ps(W_p)
@@ -1073,7 +1073,7 @@ def _warm_relax_reference(
         if Z_final.is_cuda:
             zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
         else:
-            from ._cpu import mm_bt
+            from ._host.ops import mm_bt
             zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
         R0_final = float(xp.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0
 
@@ -1262,6 +1262,7 @@ def _refit_every_row(model, X_new, n_update_epochs: int | None) -> bool:
     if reason is not None:
         model.__dict__.clear()
         model.__dict__.update(before)
+    model.fit_backend_ = "native" if xp.native() else ("native" if model._every_row_device().type == "cuda" else "cpu")
     model.fit_route_ = {"rows": "landmarks" if reason else "all", "reason": reason}
     if reason is None and getattr(model, "_fit_streamed", False):
         model.fit_route_["streamed"] = True
@@ -1350,6 +1351,7 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
         n_update_epochs=steps, mass_pt_np=w_atlas.astype(np.float32), f_new_frac=f_new_frac, from_every_row=every_row,
     )
     if every_row:
+        model.fit_backend_ = "native" if xp.native() else ("native" if model._every_row_device().type == "cuda" else "cpu")
         model.fit_route_ = {"rows": "landmarks", "reason": (getattr(model, "fit_route_", None) or {}).get("reason") or "the reference had been cut down to landmarks"}
 
     from .megascale import project_atlas

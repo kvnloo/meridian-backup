@@ -152,6 +152,7 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
     return sample, pick.astype(np.int64, copy=False), w_tilde, full_mean, full_scale
 
 
+@xp.entry
 @xp.no_grad()
 def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
                   chunk_size=262144):
@@ -198,6 +199,7 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
     return result
 
 
+@xp.entry
 @xp.no_grad()
 def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
                           n_polish_epochs: int | None = None, chunk_size: int = 262144,

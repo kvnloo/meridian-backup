@@ -92,6 +92,48 @@ def libraries():
     return out
 
 
+def _system_lib(base_name, patterns):
+    import ctypes
+    import ctypes.util
+
+    dirs = []
+    for raw in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep):
+        if raw:
+            dirs.append(raw)
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix:
+        dirs.append(os.path.join(conda_prefix, "lib"))
+    dirs.extend(("/usr/local/cuda/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib64"))
+    for base in dirs:
+        d = pathlib.Path(base)
+        if not d.is_dir():
+            continue
+        for pat in patterns:
+            hits = sorted(h for h in d.glob(pat) if h.is_file())
+            if hits:
+                return hits[0]
+    found = ctypes.util.find_library(base_name)
+    if found:
+        p = pathlib.Path(found)
+        if p.is_file():
+            return p
+        return pathlib.Path(found)
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def cublas_path():
+    """Locate optional libcublas without importing PyTorch or initializing a context."""
+    hit = _dist_lib("nvidia-cublas", "cublas")
+    if hit is not None:
+        return hit
+    return _system_lib("cublas", ("libcublas.so.*", "libcublas.so"))
+
+
+def has_cublas() -> bool:
+    return cublas_path() is not None
+
+
 def _load_fft(path):
     """Map cuFFT from a private regular file, not an inflated container layer.
 
@@ -173,13 +215,12 @@ def prepare(dev):
     """
     if dev.prepared:
         return
-    from .kernels import installed, units
+    from .kernels import startup_units
 
     with _compile_lock:
         images = _images.get(dev.arch)
         if images is None:
-            required = set(units())
-            dev.artifacts.update(installed(dev.arch, required))
+            required = set(startup_units())
             dev.compile(required)
             images = {key: dev.artifacts[key] for key in required if key in dev.artifacts}
             if len(images) == len(required):
@@ -195,12 +236,16 @@ def prepare(dev):
 def execute(dev):
     prepare(dev)
     with dev, using(dev):
+        import numpy as _np
         from . import api as _api
 
-        own_flag = dev._deferred_index_error is None
-        if own_flag:
-            dev._deferred_index_error = _api.zeros((), dtype=_api.int32, device=dev.place)
-            dev._has_deferred_index = False
+        prev_flag = dev._deferred_index_error
+        prev_has = dev._has_deferred_index
+        own_host = dev._deferred_index_host is None
+        if own_host:
+            dev._deferred_index_host = _np.zeros((), dtype=_np.int32)
+        dev._deferred_index_error = _api.zeros((), dtype=_api.int32, device=dev.place)
+        dev._has_deferred_index = False
         ok = False
         try:
             dev.scratch = {}
@@ -210,15 +255,13 @@ def execute(dev):
             try:
                 if ok:
                     dev.check_index_error()
-                elif not own_flag and dev._has_deferred_index:
-                    dev._has_deferred_index = False
-                    if dev._deferred_index_error is not None:
-                        dev._deferred_index_error.zero_()
             finally:
-                if own_flag:
-                    dev._deferred_index_error = None
-                    dev._has_deferred_index = False
-                dev.scratch.clear()
-                dev.layouts.clear()
-                dev.formats.clear()
-                dev.trim()
+                dev._deferred_index_error = prev_flag
+                dev._has_deferred_index = prev_has
+                if own_host:
+                    dev._deferred_index_host = None
+                if prev_flag is None:
+                    dev.scratch.clear()
+                    dev.layouts.clear()
+                    dev.formats.clear()
+                    dev.trim()

@@ -296,8 +296,11 @@ class HostGenerator:
         # state over the rest without constructing the whole permutation.
         for begin in range(take, n - 1, 1 << 20):
             self.word(min(n - 1 - begin, 1 << 20), False)
-        target = {}
+        from .. import _host
         out = np.empty(prefix, dtype=np.int64)
+        if prefix == n and _host.invoke("permute", (draws, out)):
+            return out
+        target = {}
         for i, x in enumerate(draws):
             j = i + int(x) % (n - i)
             out[i] = target.get(j, j)

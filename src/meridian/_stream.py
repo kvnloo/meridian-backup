@@ -47,6 +47,10 @@ class Pointer:
     def __init__(self, device, addr):
         self.device, self.addr = device, addr
 
+    @property
+    def is_cuda(self) -> bool:
+        return self.device.type == "cuda"
+
     def data_ptr(self):
         return self.addr
 
@@ -532,6 +536,10 @@ class Rows:
     the same row order as `index_select`; the result, not the table, is a
     device tensor. Dense repeated access can cache the very same bytes.
     """
+
+    @property
+    def is_cuda(self) -> bool:
+        return self.device.type == "cuda"
 
     def __init__(self, pool, shape):
         self.pool, self.device = pool, pool.device

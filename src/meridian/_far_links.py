@@ -119,7 +119,7 @@ class FarLinks:
         start = xp.zeros(len(size) + 1, device=dev, dtype=xp.int32)
         start[1:] = size.cumsum(0)
         center = xp.zeros((len(size), D), device=dev, dtype=xp.float64)
-        step = max(1, (1 << 25) // D)
+        step = max(1, (1 << (25 if dev.type == "cuda" else 20)) // D)
         for a in range(0, N, step):
             center.index_add_(0, lists[a:a + step], X[a:a + step].double())
         center /= size.clamp_min(1)[:, None]
@@ -163,6 +163,10 @@ class FarLinks:
             self._reverse()
 
     def _reverse(self, step: int = 1 << 24) -> None:
+        if self.to.device.type == "cpu":
+            from ._host.ops import transpose
+            self.ptr, self.rev, self.rev_level = transpose(self.to, per_level=self.s)
+            return
         N, m, to = self.N, self.to.shape[1], self.to.view(-1)
         count = xp.zeros(N, device=to.device, dtype=xp.int64)
         for a in range(0, len(to), step):
@@ -182,7 +186,19 @@ class FarLinks:
             j0 = j1
 
     def compact(self) -> None:
-        if not self.levels or self.N > 1 << 24 or self.to.device.type != "cuda":
+        if not self.levels or self.N > 1 << 24 or self.to.dtype != xp.int32:
+            return
+        if self.to.device.type == "cpu":
+            # A reverse address and a four-bit scale fit in 24 bits. Only
+            # pack after the transpose, once the solver owns both tables.
+            from . import _host
+            if _host.available() and self.N <= 1 << 20 and self.levels <= 16:
+                low = xp.empty_like(self.to, dtype=xp.int16)
+                back = xp.empty_like(self.rev, dtype=xp.int16)
+                tag = xp.empty(self.to.numel() + len(self.rev), device=self.to.device, dtype=xp.uint8)
+                args = self.to, self.rev, self.rev_level, low, back, tag
+                if _host.run("fold_far", args, (self.levels,)):
+                    self.to, self.rev, self.rev_level = low, back, tag
             return
         step = 1 << 24
         for a in range(0, len(self.rev), step):
@@ -206,6 +222,9 @@ class FarLinks:
                                  column.long().contiguous(), ids), (len(row), self.to.shape[1]), len(row))
             return ids
         ids = self.to[row, column]
+        if self.to.device.type == "cpu" and self.to.dtype == xp.int16:
+            high = self.rev_level[row * self.to.shape[1] + column].int()
+            return (ids.int() & 65535) | (high << 16)
         if self.rev_level is None:
             ids = ids.int() & 65535
             if self.high is not None:

@@ -116,7 +116,8 @@ def test_euler_betti_blocks_wide_fork_tree_where_spectral_alone_passes():
     Without e_topo, the 2-hop centroid spectrum around tree forks appears 2-D and unrolls; with Euler e_topo=1.0,
     the tree short-circuits cleanly to exact alpha_geo == 0.0.
     """
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from meridian.geodesic import compute_developable_macro_metric, _centroid_1d_deficit
 
     # Construct a 12-node coiled planar 2D branching tree (beta_1 = 0, e_thick = 0, high e_bend, low e_spec)
@@ -168,7 +169,8 @@ def test_euler_betti_blocks_wide_fork_tree_where_spectral_alone_passes():
 
 def test_apsp_gpu_exact_parity_with_scipy():
     """Verify _apsp_gpu matches scipy.sparse.csgraph.shortest_path bit-identically (incl. disconnected node)."""
-    import pytest, torch
+    import pytest
+    torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     from scipy.sparse.csgraph import shortest_path

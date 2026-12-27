@@ -83,7 +83,7 @@ def _stress_update(z, WD, inverse, dest=None, *, cpu=False):
     B.fill_diagonal_(0.0)
     B.diagonal().sub_(B.sum(1))
     if cpu:
-        from ._cpu import mm_bt
+        from ._host.ops import mm_bt
         bz = mm_bt(B, z.T.contiguous())
         new = mm_bt(inverse, bz.T.contiguous())
     else:
@@ -107,7 +107,7 @@ def stress_layout(D, mass, Z, charts=(), n_iter: int = 200):
     like, (D, mass, Z) = Z, (t.double().to("cpu" if len(Z) <= 128 else Z.device) for t in (D, mass, Z))                  # small matrices take less time on the CPU
     is_cpu = (like.device.type == "cpu")
     if is_cpu:
-        from ._cpu import det_pinv_sym, det_sum
+        from ._host.ops import det_pinv_sym, det_sum
     D = D.clamp_min(1e-6 * float(D.median()) + 1e-30)
     m = (mass / mass.sum()).clamp_min(1e-6)
     W = m[:, None] * m[None] / D.square()
@@ -227,7 +227,9 @@ class GlobalOrder:
         else:
             ok = bary_reduce_cuda(out, self.idx, self.B, self.inv_mass, self.g_patch) is not None
             ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=own, alpha_spread=1.0 - own)
-        out.sub_(out.mean(0, keepdim=True)).mul_(self.w_row)
+        from . import _host
+        if out.is_cuda or not _host.run("scale_centered", (out,), (self.w_row,)):
+            out.sub_(out.mean(0, keepdim=True)).mul_(self.w_row)
         if self.terms is not None:
             ok = ok and patch_grad_2d_cuda(self.z, *self.terms, self.sums, self.g_patch)
             if self.projection is not None:

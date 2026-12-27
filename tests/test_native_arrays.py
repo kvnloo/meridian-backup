@@ -284,11 +284,7 @@ def test_driver_errors_are_not_all_shortages():
         assert not isinstance(exc.value, HostMemoryShortage)
 
 
-def test_requery_finds_distinct_near_coincidences():
-    import torch
-
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
-        pytest.skip("requires a GPU supporting the native array path")
+def test_requery_finds_distinct_near_coincidences(device):
     m = MERIDIAN(device="cuda", n_epochs=44)
     rng = np.random.default_rng(34)
     a = rng.normal(size=(2, 12)).astype("f")
@@ -392,7 +388,7 @@ def test_cpu_retry_of_second_chunk_restarts_from_original_reference(device, monk
 
 def test_draw_levels_and_following_words(gpu):
     """One draw uses exponential clocks, while a batch samples the CDF."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     # A moving kernel is bracketed by one level or two adjacent levels.
     weights = np.zeros(14, dtype=np.float32)
@@ -421,7 +417,7 @@ def test_draw_levels_and_following_words(gpu):
 
 
 def test_real_fft_matches_two_axis_order_and_preserves_input(gpu):
-    import torch
+    torch = pytest.importorskip("torch")
 
     for m, n in ((127, 127), (512, 512), (256, 128), (63, 96)):
         x = np.random.default_rng(83).normal(size=(m, n)).astype("f")
@@ -439,7 +435,7 @@ def test_real_fft_matches_two_axis_order_and_preserves_input(gpu):
 
 
 def test_bounded_sampling_matches_double_clocks_and_counter(gpu):
-    import torch
+    torch = pytest.importorskip("torch")
 
     for n in (1, 255, 257, 6012, 1306127):
         expected = torch.Generator(device="cuda").manual_seed(n)
@@ -703,8 +699,10 @@ def test_default_wheel_image_runs_without_compiler(device, monkeypatch, tmp_path
     """A release built without a card still contains code for this one."""
     import runpy
     from shutil import copyfile
-    from meridian._native import driver, kernels
+    from meridian._native import driver, kernels, runtime
 
+    if "nvrtc" not in (runtime.libraries() or {}):
+        pytest.skip("NVRTC required to build test wheel image")
     script = Path(__file__).resolve().parents[1] / "packaging" / "build_cuda.py"
     builder = tmp_path / "packaging" / script.name
     builder.parent.mkdir()
@@ -810,9 +808,7 @@ def test_libraries_decoupled_from_nvrtc(monkeypatch):
     from importlib.metadata import PackageNotFoundError
     from meridian._native import runtime
 
-    runtime.libraries.cache_clear()
-    baseline = runtime.libraries()
-    has_cufft = baseline is not None and "cufft" in baseline
+    has_cufft = (runtime._dist_lib("nvidia-cufft", "cufft") or runtime._system_cufft()) is not None
     orig_dist = runtime.distribution
 
     def fake_dist(name):
@@ -922,6 +918,41 @@ def test_deferred_index_error_and_refresh_data_ptr(monkeypatch):
     _run_nested_isolated()
     assert dev.live == 0
 
+    # 3b. Outer OOB error set BEFORE a nested execute() that raises a caught exception is preserved.
+    def _run_outer_oob_preserved():
+        with runtime.execute(dev):
+            a = api.arange(4, device=dev.place, dtype=np.float32)
+            bad = api.tensor([99], device=dev.place, dtype=np.int64)
+            _ = a[bad]
+            with pytest.raises(ValueError):
+                with runtime.execute(dev):
+                    raise ValueError("inner failure")
+
+    with pytest.raises(IndexError):
+        _run_outer_oob_preserved()
+    assert dev.live == 0
+    assert dev.pins == 0
+
+    # 3c. Piggybacked D2H read after indexed op uses a single stream.synchronize() (no secondary sync).
+    def _check_single_sync_piggyback():
+        syncs = []
+        orig_sync = driver.Stream.synchronize
+        monkeypatch.setattr(driver.Stream, "synchronize", lambda s: (syncs.append(1), orig_sync(s))[1])
+        try:
+            with runtime.execute(dev):
+                a = api.arange(8, device=dev.place, dtype=np.float32)
+                idx = api.tensor([2], device=dev.place, dtype=np.int64)
+                syncs.clear()
+                v = float(a[idx].item())
+                assert v == 2.0
+                assert len(syncs) == 1
+        finally:
+            monkeypatch.setattr(driver.Stream, "synchronize", orig_sync)
+
+    _check_single_sync_piggyback()
+    assert dev.live == 0
+    assert dev.pins == 0
+
     # 4. Refresh.__call__ stores GPU data_ptr() (not Python object id()) in its cache key.
     def _check_refresh_key():
         with runtime.execute(dev):
@@ -941,3 +972,76 @@ def test_deferred_index_error_and_refresh_data_ptr(monkeypatch):
 
     _check_refresh_key()
     assert dev.live == 0
+
+
+@pytest.mark.parametrize("dim,k", [(2, 65), (3, 15), (4, 15)])
+def test_packaged_queries_and_charts_do_not_need_runtime_compilation(device, monkeypatch, dim, k):
+    """Both the fitted map and new rows must use only wheel-supplied programs."""
+    from meridian._native import driver, kernels, runtime
+    from meridian import _place
+
+    runtime.prepare(device)
+    # Stage the same sources as a wheel build; exclude unrelated chart widths.
+    from meridian import _charts_cuda
+    other = {(_charts_cuda.nd_source(d), True) for d in _charts_cuda.ND_WIDTHS if d != dim}
+    device.compile(set(kernels.units()) - other)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A fit or transform requested a missing CUDA image")
+
+    monkeypatch.setattr(driver, "Compiler", unexpected)
+    x = np.random.default_rng(45).normal(size=(1031, 13)).astype(np.float32)
+    fit = MERIDIAN(device="cuda", n_components=dim, n_neighbors=k, n_epochs=35).fit(x[:1024])
+    ref = fit.embedding_.copy()
+    assert fit._native_fit and np.isfinite(ref).all()
+    q = fit.transform(x[1024:])
+    assert np.isfinite(q).all() and q.shape == (7, dim)
+    # The last partial workspace panel must address its own query coordinates.
+    monkeypatch.setattr(_place, "_WORK_BYTES", 3 * 8 * ((7 * k + 1) // 2 + 2 * dim))
+    np.testing.assert_allclose(fit.transform(x[1024:]), q, atol=1e-5, rtol=1e-5)
+    np.testing.assert_array_equal(fit.embedding_, ref)
+
+
+def test_fit_backend_exposes_active_runtime():
+    """fit_backend_ reports 'native' or 'cpu' without altering fit_route_."""
+    from meridian import MERIDIAN
+
+    x = np.random.default_rng(0).normal(size=(120, 8)).astype(np.float32)
+    m_cpu = MERIDIAN(device="cpu", n_epochs=20, seed=0).fit(x)
+    assert m_cpu.fit_backend_ == "cpu"
+    assert m_cpu.fit_route_ == {"rows": "all", "reason": None}
+    m_gpu = MERIDIAN(device="cuda", n_epochs=20, seed=0).fit(x)
+    if getattr(m_gpu, "_native_fit", False):
+        assert m_gpu.fit_backend_ == "native"
+        assert m_gpu.fit_route_ == {"rows": "all", "reason": None}
+
+
+def test_optional_cublas_parity_and_fallback(monkeypatch):
+    """Optional lazy libcublas matches native GEMM on wide matrices and falls back cleanly when absent."""
+    from meridian._native import api, runtime
+
+    dev = runtime.device("cuda:0")
+    if dev is None:
+        pytest.skip("No native CUDA device")
+    rng = np.random.default_rng(19)
+    a_np = rng.normal(size=(256, 2048)).astype(np.float32)
+    b_np = rng.normal(size=(256, 2048)).astype(np.float32)
+
+    def _run_mm():
+        with runtime.execute(dev):
+            a = api.as_tensor(a_np, device=dev.place)
+            b = api.as_tensor(b_np, device=dev.place)
+            return (a @ b.T).cpu().numpy()
+
+    out_with = _run_mm()
+    if runtime.has_cublas():
+        assert isinstance(dev._cublas, tuple)
+    old_cb = dev._cublas
+    dev._cublas = False
+    try:
+        out_without = _run_mm()
+    finally:
+        dev._cublas = old_cb
+    assert np.allclose(out_with, out_without, atol=1e-3, rtol=1e-4)
+    assert dev.live == 0
+    assert dev.pins == 0

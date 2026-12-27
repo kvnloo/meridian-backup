@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 from scipy.spatial import cKDTree
 from scipy.special import erfc
 

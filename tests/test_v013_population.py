@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian._cpu import lmc_pop_grad_cpu
@@ -358,17 +358,20 @@ def test_cuda_driver_none_fallback(monkeypatch):
     assert Y.shape == (500, 2) and np.isfinite(Y).all()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_without_cuda_bindings_a_map_of_every_row_is_the_one_of_the_cpu(monkeypatch):
+def test_without_cuda_driver_a_map_of_every_row_is_the_one_of_the_cpu(monkeypatch):
     import meridian._opt_cuda as oc
     X = np.random.default_rng(0).standard_normal((500, 12)).astype(np.float32)
     on_cpu = MERIDIAN(device="cpu", seed=0).fit(X)
     monkeypatch.setattr(oc, "_get_driver", lambda: None)
-    with pytest.warns(RuntimeWarning, match="needs cuda-bindings"):
+    with pytest.warns(RuntimeWarning):
         m = MERIDIAN(device="cuda", seed=0).fit(X)
+    assert m.device_str == "cuda" and not m._native_fit
     assert m.fit_route_ == {"rows": "all", "reason": None}
     assert np.abs(m.embedding_ - on_cpu.embedding_).max() < 1e-2 * np.abs(on_cpu.embedding_).max()
-    assert np.isfinite(m.transform(X[:20] + 0.01)).all()
+    with pytest.warns(RuntimeWarning):
+        placed = m.transform(X[:20] + 0.01)
+    np.testing.assert_array_equal(placed, on_cpu.transform(X[:20] + 0.01))
+    assert np.isfinite(placed).all()
 
 
 def test_tiny_radius_slope_no_cancellation_spike():

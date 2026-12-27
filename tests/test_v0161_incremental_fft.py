@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian._incremental import _FrozenRefField2D
@@ -77,7 +77,8 @@ def test_partial_fit_frozen_cuda_large_batch_uses_fft2d_not_rff(monkeypatch):
 
 def test_frozen_ref_field_outlier_robust_grid_resolution():
     """Single far outlier in Y_ref must not coarsen the grid over the main atlas body."""
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from meridian._incremental import _FrozenRefField2D
     from meridian.primitives import fft_cauchy_repulsion_2d
 

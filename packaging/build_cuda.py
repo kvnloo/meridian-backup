@@ -9,7 +9,7 @@ architectures supported by the native path.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
 import os
 from pathlib import Path
@@ -17,34 +17,11 @@ import sys
 from zipfile import ZipFile, ZipInfo
 
 
-def _build_arch(args):
-    arch, source_str, paths = args
-    if source_str not in sys.path:
-        sys.path.insert(0, source_str)
-    from meridian._native import kernels
-    from meridian._native.driver import Compiler
-
-    root = Path(kernels.__file__).resolve().parent
-    units = set(kernels.units())
-    dest = root / f"sm_{arch}.zip"
-    worker = Compiler(arch, paths)
-    try:
-        entries = {kernels.binary_name(arch, u): u for u in units}
-        with ZipFile(dest, "w") as archive:
-            for name, unit in sorted(entries.items()):
-                archive.writestr(ZipInfo(name), worker.binary(*unit).tobytes())
-    finally:
-        worker.close()
-    if kernels.installed(arch, units).keys() != units:
-        raise RuntimeError(f"Incomplete image set for architecture {arch}")
-    return arch, len(units)
-
-
 def prepare(architectures):
     source = Path(__file__).resolve().parents[1] / "src"
     sys.path.insert(0, str(source))
     from meridian._native import kernels, runtime
-    from meridian._native.driver import abi
+    from meridian._native.driver import Compiler, abi
 
     paths = runtime.libraries()
     if paths is None or "nvrtc" not in paths or "nvrtc-builtins" not in paths:
@@ -62,14 +39,35 @@ def prepare(architectures):
         architectures = sorted(a for a in targets if a >= 80)
         if not architectures:
             raise RuntimeError("The compiler has no compatible CUDA target")
-    jobs = [(arch, str(source), paths) for arch in architectures]
-    workers = min(len(jobs), max(1, os.cpu_count() or 1))
+    units = set(kernels.units())
+
+    def _compile_arch(arch):
+        dest = root / f"sm_{arch}.zip"
+        worker = Compiler(arch, paths)
+        try:
+            entries = {kernels.binary_name(arch, u): u for u in units}
+            with ZipFile(dest, "w") as archive:
+                for name, unit in sorted(entries.items()):
+                    archive.writestr(ZipInfo(name), worker.binary(*unit).tobytes())
+        finally:
+            worker.close()
+        if kernels.installed(arch, units).keys() != units:
+            raise RuntimeError(f"Incomplete image set for architecture {arch}")
+
+    workers = min(len(architectures), max(1, os.cpu_count() or 1))
     if workers == 1:
-        for j in jobs:
-            _build_arch(j)
+        for arch in architectures:
+            _compile_arch(arch)
     else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(_build_arch, jobs))
+        # Hold process-level library references across parallel threads so
+        # per-worker dlclose() calls never unload shared NVRTC symbols early.
+        _keep_builtins = ct.CDLL(str(paths["nvrtc-builtins"]))
+        _keep_nvrtc = ct.CDLL(str(paths["nvrtc"]))
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_compile_arch, architectures))
+        finally:
+            del _keep_nvrtc, _keep_builtins
 
 
 if __name__ == "__main__":

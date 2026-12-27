@@ -40,6 +40,7 @@ def _robust_scale(v: xp.Tensor) -> tuple[float, float]:
     return med, mad
 
 
+@xp.array_helper
 def fit_ood_state(
     ref_knn_idx: xp.Tensor,
     ref_knn_dists: xp.Tensor,
@@ -98,6 +99,7 @@ def fit_ood_state(
         }
 
 
+@xp.array_helper
 def score_ood(
     q_idx: xp.Tensor,
     q_dists: xp.Tensor,
@@ -234,7 +236,7 @@ def _distortion(x, y, state, input_scale, map_scale, *, distances=False):
     mass = state["m_tilde"].double()
     if loss.is_cuda:
         return (loss @ (mass / mass.sum().clamp_min(1.e-12))).to(y.dtype)
-    from ._cpu import det_sum, mm_bt
+    from ._host.ops import det_sum, mm_bt
     w = (mass / det_sum(mass).clamp_min(1.e-12)).unsqueeze(0)
     return mm_bt(loss, w).squeeze(1).to(y.dtype)
 
@@ -374,6 +376,7 @@ def _distortion_from_dist(d_in, y, state, input_scale, map_scale):
 
 
 @xp.no_grad()
+@xp.array_helper
 def place_queries_with_diagnostics(
     X_q: xp.Tensor | None,
     q_idx: xp.Tensor,

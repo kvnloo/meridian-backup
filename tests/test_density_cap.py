@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 from scipy.ndimage import gaussian_filter
 from scipy.spatial.distance import pdist
 from scipy.stats import spearmanr

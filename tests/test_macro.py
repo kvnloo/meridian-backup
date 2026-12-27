@@ -1,7 +1,7 @@
 """Macro target: rank order, scale invariance, bounds, and the compression control."""
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian._macro import macro_target, pair_scale, weighted_median

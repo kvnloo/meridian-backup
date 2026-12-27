@@ -1,6 +1,6 @@
 """Independent checks of complete, bounded CUDA row operations."""
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian._opt_cuda import _get_driver
 

@@ -1,4 +1,4 @@
-"""Private stream-ordered device storage and kernel dispatch for 2D embedding."""
+"""Private stream-ordered device storage and kernel dispatch for embedding and placement."""
 
 from __future__ import annotations
 
@@ -168,26 +168,52 @@ class _Arguments:
         self.single = (ct.c_float * (2 * size)).from_buffer(self.words)
         self.base = ct.addressof(self.words)
         self.address = (P * size)()
+        self._ptr = ct.addressof(self.address)
+        for i in range(size):
+            self.address[i] = self.base + i * 8
+        self._dirty = []
 
     def pack(self, device, args):
+        words = self.words
+        address = self.address
+        base = self.base
+        dirty = self._dirty
+        if dirty:
+            for idx in dirty:
+                address[idx] = base + idx * 8
+            dirty.clear()
         for i, a in enumerate(args):
-            if a is None:
-                self.words[i] = 0
+            t = type(a)
+            if t is int:
+                if not -2147483648 <= a < 2147483648:
+                    raise OverflowError("Use an explicit 64-bit kernel parameter")
+                words[i] = a
+            elif t is float:
+                self.single[i * 2] = a
+            elif a is None:
+                words[i] = 0
+            elif t is Allocation:
+                if a.state is not device:
+                    raise ValueError("Kernel argument belongs to the host or a different device")
+                words[i] = a.ptr
+            elif hasattr(a, "_address"):
+                if a.gpu is not device:
+                    raise ValueError("Kernel argument belongs to the host or a different device")
+                words[i] = a._address
             elif hasattr(a, "data_ptr"):
                 if getattr(a, "gpu", device) is not device:
                     raise ValueError("Kernel argument belongs to the host or a different device")
-                self.words[i] = a.data_ptr()
+                words[i] = a.data_ptr()
             elif isinstance(a, (float, np.floating)):
                 self.single[i * 2] = a
             elif isinstance(a, (int, np.integer)):
-                if not -(1 << 31) <= a < 1 << 31:
+                if not -2147483648 <= a < 2147483648:
                     raise OverflowError("Use an explicit 64-bit kernel parameter")
-                self.words[i] = int(a)
+                words[i] = int(a)
             else:
-                self.address[i] = ct.addressof(a)
-                continue
-            self.address[i] = self.base + i * 8
-        return ct.addressof(self.address)
+                address[i] = ct.addressof(a)
+                dirty.append(i)
+        return self._ptr
 
 
 class Device:
@@ -221,13 +247,15 @@ class Device:
         self.depth = self.pins = 0
         self.planner = self.index_error = None
         self._deferred_index_error = None
+        self._deferred_index_host = None
         self._has_deferred_index = False
         from .buffer import Place
         self.place = Place('cuda', self.index)
         self.returned = []
         self.layouts = {}
         self.formats = {}
-        self._args = _Arguments(0)
+        self._args = _Arguments(16)
+        self._cublas = None
 
     def check_index_error(self):
         if not self._has_deferred_index or self.planner is not None:
@@ -240,6 +268,10 @@ class Device:
 
     def compile(self, units):
         todo = set(units) - self.artifacts.keys() - self.modules.keys()
+        if todo:
+            from .kernels import installed
+            self.artifacts.update(installed(self.arch, todo))
+            todo.difference_update(self.artifacts)
         if todo:
             worker = Compiler(self.arch, self.paths)
             try:
@@ -359,6 +391,55 @@ class Device:
                 self.region.trim()
         return int(checked(cu.cuMemAllocFromPoolAsync(size, self.pool, stream.handle)))
 
+    def cublas(self):
+        """Return optional lazy (lib, handle) bound to self.stream with IEEE FP32 math, or None."""
+        if self._cublas is not None:
+            return self._cublas or None
+        from . import runtime as _rt
+
+        path = _rt.cublas_path()
+        if path is None:
+            self._cublas = False
+            return None
+        try:
+            if path.is_file():
+                for lt in sorted(path.parent.glob("libcublasLt.so*")):
+                    if lt.is_file():
+                        ct.CDLL(str(lt), mode=ct.RTLD_GLOBAL)
+                        break
+            lib = ct.CDLL(str(path))
+            create = lib.cublasCreate_v2
+            create.argtypes, create.restype = (ct.POINTER(P),), ct.c_int
+            destroy = lib.cublasDestroy_v2
+            destroy.argtypes, destroy.restype = (P,), ct.c_int
+            set_stream = lib.cublasSetStream_v2
+            set_stream.argtypes, set_stream.restype = (P, P), ct.c_int
+            set_math = lib.cublasSetMathMode
+            set_math.argtypes, set_math.restype = (P, ct.c_int), ct.c_int
+            sgemm = lib.cublasSgemm_v2
+            sgemm.argtypes = (P, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                              ct.POINTER(ct.c_float), cu.D, ct.c_int, cu.D, ct.c_int,
+                              ct.POINTER(ct.c_float), cu.D, ct.c_int)
+            sgemm.restype = ct.c_int
+            dgemm = lib.cublasDgemm_v2
+            dgemm.argtypes = (P, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                              ct.POINTER(ct.c_double), cu.D, ct.c_int, cu.D, ct.c_int,
+                              ct.POINTER(ct.c_double), cu.D, ct.c_int)
+            dgemm.restype = ct.c_int
+            h = P()
+            if create(ct.byref(h)) != 0:
+                self._cublas = False
+                return None
+            if set_stream(h, self.stream.handle) != 0 or set_math(h, 0) != 0:
+                destroy(h)
+                self._cublas = False
+                return None
+            self._cublas = (lib, h, sgemm, dgemm, destroy)
+            return self._cublas
+        except OSError:
+            self._cublas = False
+            return None
+
     def close(self):
         if self.closed:
             return
@@ -366,6 +447,14 @@ class Device:
             raise RuntimeError("Cannot release CUDA device with live allocations, calls or pins")
         self.closed = True
         if self.context is not None:
+            if self._cublas:
+                _, h, _, _, destroy = self._cublas
+                checked(cu.cuCtxPushCurrent(self.context))
+                try:
+                    destroy(h)
+                finally:
+                    checked(cu.cuCtxPopCurrent())
+            self._cublas = None
             self._release()
         self.fft = None
         self.kernels.clear()
@@ -465,20 +554,39 @@ class Device:
         checked(cu.cuMemcpyDtoDAsync(dest, src, n, self.stream.handle))
 
     def launch(self, source, name, args, blocks, threads=256, fast=False, shared=0):
-        def triple(d):
-            d = d if isinstance(d, tuple) else (d,)
-            return d + (1,) * (3 - len(d))
-
-        grid, block = triple(blocks), triple(threads)
-        if any(z < 0 for z in grid) or not (1 <= math.prod(block) <= 1024):
+        if type(blocks) is int:
+            gx, gy, gz = blocks, 1, 1
+        else:
+            n_b = len(blocks)
+            gx = blocks[0]
+            gy = blocks[1] if n_b > 1 else 1
+            gz = blocks[2] if n_b > 2 else 1
+        if type(threads) is int:
+            bx, by, bz = threads, 1, 1
+        else:
+            n_t = len(threads)
+            bx = threads[0]
+            by = threads[1] if n_t > 1 else 1
+            bz = threads[2] if n_t > 2 else 1
+        if gx < 0 or gy < 0 or gz < 0 or not (1 <= bx * by * bz <= 1024):
             raise ValueError("Invalid CUDA grid")
-        if 0 in grid:
+        if gx == 0 or gy == 0 or gz == 0:
             return
 
-        if len(args) > len(self._args.words):
-            self._args = _Arguments(len(args))
+        n_args = len(args)
+        if n_args > len(self._args.words):
+            self._args = _Arguments(n_args)
         ptr = self._args.pack(self, args)
-        kernel = self.kernel(source, name, fast)
+        name_b = name.encode() if isinstance(name, str) else name
+        kernel = self.kernels.get(((source, bool(fast)), name_b))
+        if kernel is None:
+            kernel = self.kernel(source, name, fast)
         if self.recorder is not None:
-            self.recorder.kernel(kernel, grid, block, shared, args)
-        checked(cu.cuLaunchKernel(kernel, *grid, *block, shared, self.stream.handle, ptr, 0))
+            self.recorder.kernel(kernel, (gx, gy, gz), (bx, by, bz), shared, args)
+        raw = cu._raw_cuLaunchKernel
+        if raw is not None:
+            st = raw(kernel, gx, gy, gz, bx, by, bz, shared, self.stream.handle, ptr, 0)
+            if st != 0:
+                checked((st,))
+        else:
+            checked(cu.cuLaunchKernel(kernel, gx, gy, gz, bx, by, bz, shared, self.stream.handle, ptr, 0))

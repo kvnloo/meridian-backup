@@ -3,7 +3,7 @@
 Such a fit runs the same code on both devices: `_opt_cuda._launch_ex` takes the CUDA kernel for tensors on a GPU, and for tensors on
 the CPU the function of the same name in this file. The arguments are the same and, up to rounding, so are the results. The results of
 these functions do not depend on the number of threads: a sum that several threads add to is split into a fixed number of parts. What
-PyTorch and its linear algebra compute between two of them can differ in the last bits, and with it the map.
+NumPy and its linear algebra compute between two of them can differ in the last bits, and with it the map.
 """
 import contextlib
 import functools
@@ -17,7 +17,7 @@ import threading
 import numpy as np
 import numba as _numba
 from numba import config, get_num_threads, njit, prange, types
-import torch
+from . import _arrays as xp
 
 from . import _cpu
 
@@ -53,7 +53,7 @@ def _nothing(array: types.Array) -> np.ndarray:
 
 
 def _declared(kernel) -> tuple:
-    return tuple(kernel.py_func.__annotations__.values())
+    return tuple(getattr(kernel, "py_func", kernel).__annotations__.values())
 
 
 def run(name: bytes, tensors, scalars) -> bool:
@@ -141,7 +141,7 @@ def compile_ahead(memory: float) -> None:
         names = sorted(kernels, key=lambda name: len(kernels[name][0].py_func.__code__.co_code))                    # long code takes long to compile
         kernel, kinds = kernels[names[0]]
         kernel.compile(kinds)
-        workers = int(min(get_num_threads(), torch.get_num_threads(), _WORKERS, memory / _ROOM))
+        workers = int(min(get_num_threads(), xp.get_num_threads(), _WORKERS, memory / _ROOM))
         if kernel.stats.cache_hits or memory < 2 * _ROOM or workers < 1 or not kernel.stats.cache_path:                 # it was on disk, or RAM is below two-process headroom
             return
         busy = os.path.join(kernel.stats.cache_path, "meridian.compiling")
@@ -165,6 +165,48 @@ def _decode(u):
 # ---------------------------------------------------------------------------
 # Neighbour graph
 # ---------------------------------------------------------------------------
+
+@njit(inline="always")
+def _later(a, i, b, j):
+    # Stable ascending order, with NaNs after all numbers (including +inf).
+    if a == b:
+        return i > j
+    if np.isnan(a):
+        return not np.isnan(b) or i > j
+    return a > b
+
+
+@njit(inline="always")
+def _restore(values, ids, i, size, val, col):
+    while 2 * i + 1 < size:
+        c = 2 * i + 1
+        if c + 1 < size and _later(values[c + 1], ids[c + 1], values[c], ids[c]):
+            c += 1
+        if not _later(values[c], ids[c], val, col):
+            break
+        values[i], ids[i] = values[c], ids[c]
+        i = c
+    values[i], ids[i] = val, col
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def ordered_prefix(a: f2, values: f2, ids: n2):
+    """First k entries of a stable row sort. Only the output heap lives in memory."""
+    k = ids.shape[1]
+    for r in prange(len(a)):
+        row, v, j = a[r], values[r], ids[r]
+        for t in range(k):
+            v[t], j[t] = row[t], t
+        for t in range(k // 2 - 1, -1, -1):
+            _restore(v, j, t, k, v[t], j[t])
+        for t in range(k, len(row)):
+            if k and _later(v[0], j[0], row[t], t):
+                _restore(v, j, 0, k, row[t], t)
+        for t in range(k - 1, 0, -1):
+            val, col = v[t], j[t]
+            v[t], j[t] = v[0], j[0]
+            _restore(v, j, 0, t, val, col)
+
 
 @njit(**_ON)
 def merge_nearest(dots: f2, query: i1, query2: f1, cand2: f1, best_d: f2, best_i: i2, n_query: n, n_cand: n, k: n, first: n):
@@ -193,7 +235,7 @@ def merge_nearest(dots: f2, query: i1, query2: f1, cand2: f1, best_d: f2, best_i
                 D[t], I[t] = d, j
 
 
-@njit(**_ON)
+@njit(cache=True, parallel=True, error_model="numpy")
 def nearest_in_lists(X: f2, Q: f2, row: n1, tab: h2, end: i1, ids: n2, m: n, w: n, k: n):
     """No twin in CUDA. For the queries row: the k nearest rows in their lists by distances in double precision, equal ones by id; -1 where there are fewer."""
     for r in prange(m):
@@ -226,7 +268,7 @@ def shared_neighbours(nb: i2, prof: h2, out: f2, row0: n, n: n, k: n):
             key[:] = -1
             for a in range(k):
                 v = nb[i, a]
-                h = ((v * 2654435761) >> 12) & (size - 1)
+                h = ((np.int64(v) * 2654435761) >> 12) & (size - 1)
                 while key[h] >= 0:
                     h = (h + 1) & (size - 1)
                 key[h], val[h] = v, _decode(prof[i, a])
@@ -234,7 +276,7 @@ def shared_neighbours(nb: i2, prof: h2, out: f2, row0: n, n: n, k: n):
                 j, s = nb[i, t], F(0.0)
                 for a in range(k):
                     v = nb[j, a]
-                    h = ((v * 2654435761) >> 12) & (size - 1)
+                    h = ((np.int64(v) * 2654435761) >> 12) & (size - 1)
                     while key[h] >= 0:
                         if key[h] == v:
                             s += val[h] * _decode(prof[j, a])
@@ -257,20 +299,70 @@ def symmetrise(nb: i2, p: h2, w: h2, one_way: b2, n_edges: n1, k: n):
             one_way[i, s] = solo
 
 
+@njit(inline="always")
+def _edge(word, code, packed):
+    # Mixed-layout calls still see the complete 16-bit weight, including
+    # the low byte carried by the endpoint's otherwise unused high bits.
+    if packed:
+        return word & 0xFFFFFF, _decode((np.int64(code) << 8) | ((word >> 24) & 255))
+    return word, _decode(code)
+
+
+@njit(inline="always")
+def _nibble(word, tag, p):
+    upper = (np.int64(tag) >> ((p & 1) * 4)) & 15
+    return word & 0xFFFFF, _decode((upper << 12) | ((word >> 20) & 4095))
+
+
+@njit(inline="always")
+def _paired(nb, w):
+    return w.itemsize == 1 and w.shape[0] == 1 and w.size == (nb.size + 1) // 2
+
+
+@njit(inline="always")
+def _out_edge(nb, w, i, j):
+    if _paired(nb, w):
+        p = np.int64(i) * nb.shape[1] + j
+        return _nibble(nb[i, j], w[0, p // 2], p)
+    return _edge(nb[i, j], w[i, j], w.itemsize == 1)
+
+
+@njit(inline="always")
+def _in_edge(rev, tags, p, paired):
+    if paired:
+        return _nibble(rev[p], tags[p // 2], p)
+    return _edge(rev[p], tags[p], tags.itemsize == 1)
+
+
+@njit(inline="always")
+def _address(to, tags, i, j):
+    if to.itemsize == 2:
+        return (np.int64(to[i, j]) & 65535) | (np.int64(tags[np.int64(i) * to.shape[1] + j]) << 16)
+    return to[i, j]
+
+
+@njit(inline="always")
+def _incoming(to, rev, tags, p):
+    if to.itemsize == 2:
+        byte = np.int64(tags[to.size + p])
+        return byte >> 4, (np.int64(rev[p]) & 65535) | ((byte & 15) << 16)
+    return np.int64(tags[p]), np.int64(rev[p])
+
+
 @njit(**_ON)
 def attract(Y: f2, nb: i2, w: h2, ptr: n1, rev: i1, rev_w: h1, out: f2, N: n, k: n, scale: x):
     for i in prange(N):
         x, y, fx, fy = Y[i, 0], Y[i, 1], F(0.0), F(0.0)
         for s in range(k):
-            j = nb[i, s]
+            j, strength = _out_edge(nb, w, i, s)
             dx, dy = x - Y[j, 0], y - Y[j, 1]
-            c = _decode(w[i, s]) / (F(1.0) + dx * dx + dy * dy)
+            c = strength / (F(1.0) + dx * dx + dy * dy)
             fx += c * dx
             fy += c * dy
         for p in range(ptr[i], ptr[i + 1]):
-            j = rev[p]
+            j, strength = _in_edge(rev, rev_w, p, _paired(nb, w))
             dx, dy = x - Y[j, 0], y - Y[j, 1]
-            c = _decode(rev_w[p]) / (F(1.0) + dx * dx + dy * dy)
+            c = strength / (F(1.0) + dx * dx + dy * dy)
             fx += c * dx
             fy += c * dy
         out[i, 0], out[i, 1] = fx * scale, fy * scale
@@ -280,7 +372,7 @@ def attract(Y: f2, nb: i2, w: h2, ptr: n1, rev: i1, rev_w: h1, out: f2, N: n, k:
 # Far links
 # ---------------------------------------------------------------------------
 
-@njit(**_ON)
+@njit(cache=True, parallel=True, error_model="numpy")
 def team_mates(X: f2, lists: i1, start: i1, near: i2, member: i1, member_ticket: i1, ticket: i1, patch: i1, stretch2: f2, to: i2, N: n, D: n, n_near: n, first: n, enough: x, n_team: n, s: n, offset: n, m: n, n_patch: n):
     for block in prange((N + 255) // 256):
         best, ids = np.empty(s, np.float32), np.empty(s, np.int32)
@@ -308,10 +400,7 @@ def team_mates(X: f2, lists: i1, start: i1, near: i2, member: i1, member_ticket:
                     p += 1
                     if c == i:
                         continue
-                    d = F(0.0)
-                    for t in range(D):
-                        e = X[i, t] - X[c, t]
-                        d += e * e
+                    d = _cpu._ticket_distance(X[i], X[c])
                     if len(stretch2) > 0:
                         d *= stretch2[patch[i], patch[c]]
                     if d >= best[s - 1]:
@@ -335,18 +424,17 @@ def attract_far(Y: f2, to: i2, ptr: n1, rev: i1, rev_level: u1, weight: f1, widt
             if a == F(0.0):
                 continue
             for e in range(l * s, l * s + s):
-                j = to[i, e]
+                j = _address(to, rev_level, i, e)
                 dx, dy = x - Y[j, 0], y - Y[j, 1]
                 c = a / (width2[l] + dx * dx + dy * dy)
                 fx += c * dx
                 fy += c * dy
                 total += a
         for p in range(ptr[i], ptr[i + 1]):
-            l = rev_level[p]
+            l, j = _incoming(to, rev, rev_level, p)
             a = half * weight[l]
             if a == F(0.0):
                 continue
-            j = rev[p]
             dx, dy = x - Y[j, 0], y - Y[j, 1]
             c = a / (width2[l] + dx * dx + dy * dy)
             fx += c * dx
@@ -426,7 +514,7 @@ def _strips(Y, is_far, x0, ih, G, N):
 
 
 @njit(**_ON)
-def spread(Y: f2, is_far: b1, box: f1, charge: f1, rho: f2, N: n, stride: n):
+def spread(Y: f2, is_far: b1, box: f1, charge: f1, rho: f2, N: n, stride: n, off_x: n, off_y: n):
     x0, y0, ih = box[0], box[1], F(1.0) / box[2]
     order, begin = _strips(Y, is_far, x0, ih, stride // 2, N)
     n = len(begin) - 1
@@ -443,11 +531,11 @@ def spread(Y: f2, is_far: b1, box: f1, charge: f1, rho: f2, N: n, stride: n):
                 for a in range(4):
                     cw = c * wx[a]
                     for b in range(4):
-                        rho[ix - 1 + a, iy - 1 + b] += cw * wy[b]
+                        rho[ix - off_x - 1 + a, iy - off_y - 1 + b] += cw * wy[b]
 
 
-@njit(**_ON)
-def gather(Y: f2, is_far: b1, box: f1, phi: f2, grad: f2, pot: f1, N: n, stride: n):
+@njit(cache=True, parallel=True, error_model="numpy")
+def gather(Y: f2, is_far: b1, box: f1, phi: f2, grad: f2, pot: f1, N: n, stride: n, off_x: n, off_y: n):
     x0, y0, ih = box[0], box[1], F(1.0) / box[2]
     for i in prange(N):
         p, gx, gy = F(0.0), F(0.0), F(0.0)
@@ -458,20 +546,24 @@ def gather(Y: f2, is_far: b1, box: f1, phi: f2, grad: f2, pot: f1, N: n, stride:
             wy = _spline(v - F(iy))
             dx = _dspline(u - F(ix))
             dy = _dspline(v - F(iy))
+            # Cubic weights sum to one and their derivatives to zero.
+            # Subtract a common value before differencing a flat field.
+            pivot = phi[ix - off_x, iy - off_y]
             for a in range(4):
                 s, t = F(0.0), F(0.0)
                 for b in range(4):
-                    z = phi[ix - 1 + a, iy - 1 + b]
+                    z = phi[ix - off_x - 1 + a, iy - off_y - 1 + b] - pivot
                     s += wy[b] * z
                     t += dy[b] * z
                 p += wx[a] * s
                 gx += dx[a] * s
                 gy += wx[a] * t
+            p += pivot
         pot[i], grad[i, 0], grad[i, 1] = p, gx * ih, gy * ih
 
 
 @njit(**_ON)
-def gather_value(Y: f2, is_far: b1, box: f1, phi: f2, out: f1, N: n, stride: n, own: x):
+def gather_value(Y: f2, is_far: b1, box: f1, phi: f2, out: f1, N: n, stride: n, own: x, off_x: n, off_y: n):
     x0, y0, ih = box[0], box[1], F(1.0) / box[2]
     for i in prange(N):
         if is_far[i]:
@@ -481,10 +573,13 @@ def gather_value(Y: f2, is_far: b1, box: f1, phi: f2, out: f1, N: n, stride: n, 
         ix, iy = int(u), int(v)
         wx = _spline(u - F(ix))
         wy = _spline(v - F(iy))
+        pivot = phi[ix - off_x, iy - off_y]
         for a in range(4):
+            s = F(0.0)
             for b in range(4):
-                p += wx[a] * wy[b] * phi[ix - 1 + a, iy - 1 + b]
-        out[i] = p - own
+                s += wy[b] * (phi[ix - off_x - 1 + a, iy - off_y - 1 + b] - pivot)
+            p += wx[a] * s
+        out[i] = (p + pivot) - own
 
 
 @njit(inline="always")
@@ -607,9 +702,13 @@ def potential_at(Q: f2, S: f2, charge: f1, end: i1, box: f1, phi: f2, out: f1, n
                 ix, iy = int(u), int(v)
                 wx = _spline(u - F(ix))
                 wy = _spline(v - F(iy))
+                pivot = phi[ix, iy]
                 for a in range(4):
+                    value = F(0.0)
                     for b in range(4):
-                        p += wx[a] * wy[b] * phi[ix - 1 + a, iy - 1 + b]
+                        value += wy[b] * (phi[ix - 1 + a, iy - 1 + b] - pivot)
+                    p += wx[a] * value
+                p += pivot
             if near and len(end) > 0:
                 x, z = Q[i, 0], Q[i, 1]
                 cx, cy, s = _cell_of(x, box[0], inv, nc), _cell_of(z, box[1], inv, nc), F(0.0)
@@ -800,6 +899,9 @@ def _unite(parent, i, j):
 @njit(**_ON)
 def join(Y: f2, nb: i2, parent: i1, N: n, k: n, reach2: x):
     """First the links inside each part of the rows, all parts at once; then the links between two parts, one after the other."""
+    # Endpoint and code can share one word at this size. Without that
+    # packing the extra bits are already zero.
+    mask = 0xFFFFF if N <= 1 << 20 else (0xFFFFFF if N <= 1 << 24 else 0x7FFFFFFF)
     between = np.zeros(_PARTS, np.int64)
     across = np.empty((N, k), np.bool_)
     for p in prange(_PARTS):
@@ -807,7 +909,7 @@ def join(Y: f2, nb: i2, parent: i1, N: n, k: n, reach2: x):
         n = 0
         for i in range(lo, hi):
             for s in range(k):
-                j = nb[i, s]
+                j = nb[i, s] & mask
                 dx, dy = Y[i, 0] - Y[j, 0], Y[i, 1] - Y[j, 1]
                 short = dx * dx + dy * dy < reach2
                 inside = lo <= j < hi
@@ -821,7 +923,7 @@ def join(Y: f2, nb: i2, parent: i1, N: n, k: n, reach2: x):
             for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
                 for s in range(k):
                     if across[i, s]:
-                        _unite(parent, i, nb[i, s])
+                        _unite(parent, i, nb[i, s] & mask)
 
 
 @njit(**_ON)
@@ -845,18 +947,21 @@ def link_change(Y: f2, Q: f2, row: i1, piece: i1, nb: i2, w: h2, ptr: n1, rev: i
         i = row[r]
         own, yx, yy, qx, qy, e = piece[i], Y[i, 0], Y[i, 1], Q[r, 0], Q[r, 1], F(0.0)
         for t in range(k):
-            j = nb[i, t]
+            j, strength = _out_edge(nb, w, i, t)
             if piece[j] != own:
-                e += _decode(w[i, t]) * _longer(yx, yy, qx, qy, Y[j, 0], Y[j, 1], F(1.0))
+                e += strength * _longer(yx, yy, qx, qy, Y[j, 0], Y[j, 1], F(1.0))
         for p in range(ptr[i], ptr[i + 1]):
-            j = rev[p]
+            j, strength = _in_edge(rev, rev_w, p, _paired(nb, w))
             if piece[j] != own:
-                e += _decode(rev_w[p]) * _longer(yx, yy, qx, qy, Y[j, 0], Y[j, 1], F(1.0))
+                e += strength * _longer(yx, yy, qx, qy, Y[j, 0], Y[j, 1], F(1.0))
         if len(to) > 0:
             half = F(0.5) / F(s)
             for t in range(m + far_ptr[i + 1] - far_ptr[i]):
                 p = far_ptr[i] + t - m
-                l, j = (t // s, to[i, t]) if t < m else (far_level[p], far_rev[p])
+                if t < m:
+                    l, j = t // s, _address(to, far_level, i, t)
+                else:
+                    l, j = _incoming(to, far_rev, far_level, p)
                 if piece[j] == own:
                     continue
                 if weight[l] != F(0.0):
@@ -925,10 +1030,9 @@ def patch_pull(Y: f2, Z: f2, var: f1, q: f1, code: u1, base: n1, comp_row: i1, f
         W = np.empty((8, 256), np.float32)                                                # one array, so that the compiler sees that its rows do not overlap
         t0 = 0
         while t0 < n:                                                                     # runs of rows of the same component
-            c, t1 = comp_row[i0 + t0], t0 + 1
-            while t1 < n and comp_row[i0 + t1] == c:
-                t1 += 1
-            run_ = t1 - t0
+            c, address = comp_row[i0 + t0], base[i0 + t0]
+            run_ = 1 + (address & 255)
+            t1 = t0 + run_
             for t in range(run_):
                 W[0, t], W[1, t] = Y[i0 + t0 + t, 0], Y[i0 + t0 + t, 1]
             for g in range(2, 8):
@@ -939,7 +1043,7 @@ def patch_pull(Y: f2, Z: f2, var: f1, q: f1, code: u1, base: n1, comp_row: i1, f
                 for m in range(first[c + 1] - first[c]):
                     f = first[c] + m
                     ux, uy, v, w = zx[f], zy[f], zv[f], zq[f]
-                    at = base[block] + 256 * m + t0
+                    at = (address >> 8) + run_ * m
                     byte = code[at:at + run_]
                     for t in range(run_):
                         dx, dy = W[0, t] - ux, W[1, t] - uy
@@ -999,7 +1103,8 @@ def patch_change(A: f2, B: f2, row: i1, Z: f2, var: f1, q: f1, code: u1, base: n
         c = comp_row[i]
         if c < 0:
             continue
-        at, lo, hi = base[i // 256] + i % 256, first[c], first[c + 1]
+        at, stride = base[i] >> 8, 1 + (base[i] & 255)
+        lo, hi = first[c], first[c + 1]
         x, y, v, w = zx[lo:hi], zy[lo:hi], zv[lo:hi], zq[lo:hi]
         low, step, slope, mean = decode[c, 0] - fit[c, 0], decode[c, 1], fit[c, 1] / root, (fit[c, 2] + shift) * root
         Ax, Ay, Bx, By, s = A[r, 0], A[r, 1], B[r, 0], B[r, 1], F(0.0)
@@ -1007,7 +1112,7 @@ def patch_change(A: f2, B: f2, row: i1, Z: f2, var: f1, q: f1, code: u1, base: n
             ax, ay, bx, by = Ax - x[m], Ay - y[m], Bx - x[m], By - y[m]
             a = np.sqrt(np.sqrt(max(ax * ax + ay * ay + v[m], F(0.0)) + b2))
             b = np.sqrt(np.sqrt(max(bx * bx + by * by + v[m], F(0.0)) + b2))
-            T = low + step * F(code[at + 256 * m])
+            T = low + step * F(code[at + stride * m])
             s -= w[m] * (b - a) * (T - F(0.5) * slope * (a + b - F(2.0) * mean))
         out[r] += weight[i] * s
 
@@ -1622,7 +1727,7 @@ def _kept(y, P, w, r2, half, m, dim):
     return s
 
 
-@njit(**_ON)
+@njit(cache=True, parallel=True, error_model="numpy")
 def climb(Y: f2, radius2: f1, spacing: f1, listed: f1, idx: n2, d: f2, out: f2, origin: f2, copy: f1, near: f1, M: n, N: n, k: n, dim: n, steps: n, plain: n, width: x):
     blocks, half = (M + 63) // 64, 0.5 * math.sqrt(width)
     for turn in prange(blocks):
@@ -1749,7 +1854,7 @@ def _solve(A, S, k, m):
             S[a, c] = s / A[a, a]
 
 
-@njit(**_ON)
+@njit(cache=True, parallel=True, error_model="numpy")
 def row_distances(x: f2, X: f2, ids: n2, out: d2, pairs: n, N: n, k: n, D: n, at: n, to: n, down: n, across: n):
     for i in prange(pairs // k):
         for a in range(k):
@@ -1761,7 +1866,7 @@ def row_distances(x: f2, X: f2, ids: n2, out: d2, pairs: n, N: n, k: n, D: n, at
             out[i, a] = total
 
 
-@njit(**_ON)
+@njit(cache=True, parallel=True, error_model="numpy")
 def row_products(x: f2, X: f2, ids: n2, weight: f2, reach: f1, out: f3, M: n, N: n, k: n, first: n, D: n, at: n, to: n, down: n, across: n):
     wide, blocks = 256, (M + 15) // 16
     for block in prange(blocks):
@@ -1792,7 +1897,9 @@ def row_products(x: f2, X: f2, ids: n2, weight: f2, reach: f1, out: f3, M: n, N:
                     out[i, e, a] = out[i, a, e]
 
 
-@njit(**_ON)
+# The Cholesky recurrences use each rounded update on the next row.
+# Preserve that order both at first compilation and when loading the cache.
+@njit(cache=True, parallel=True, error_model="numpy")
 def chart(products: f3, weight: f2, reach: f1, near: f1, Y: f2, ids: n2, origin: f2, copy: f1, out: f2, gram: f3, M: n, k: n, dim: n):
     blocks = (M + 63) // 64
     for turn in prange(blocks):

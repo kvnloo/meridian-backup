@@ -53,7 +53,20 @@ def matmul(a, b, *, out=None, alpha=1, bias=None, distance=False):
             tmp += dif * dif
         ans = a.host(np.sqrt(tmp))
     else:
-        z = a.buffer @ b.buffer
+        # Matrix-vector products in BLAS can split a dot product across
+        # threads. Use the thread-count-deterministic C++ kernel for 2-D
+        # float32/float64 products when compiled, else contract in NumPy.
+        z = None
+        if not shape and a.dtype in (np.float32, np.float64) and m > 0 and n > 0 and k > 0:
+            from .. import _host
+            if _host.available():
+                aa = np.ascontiguousarray(a.buffer)
+                bb = np.ascontiguousarray(b.buffer)
+                zz = np.empty((m, n), dtype=a.dtype)
+                if _host.invoke("multiply", (aa, bb, zz)):
+                    z = zz
+        if z is None:
+            z = np.einsum("...ik,...kj->...ij", a.buffer, b.buffer, optimize=False, order="C")
         if alpha != 1:
             z *= alpha
         if bias is not None:
@@ -105,6 +118,7 @@ def pinv(x, *, hermitian=False):
 
 
 class linalg:
+    LinAlgError = np.linalg.LinAlgError
     norm = staticmethod(vector_norm)
     vector_norm = staticmethod(vector_norm)
     eigh = staticmethod(_lapack(np.linalg.eigh))
@@ -123,7 +137,11 @@ class Matrix(Ordered):
         """Independent unit-rate clocks for sampling a bounded reference."""
         from .api import _generator
 
-        if not self.is_cuda or self.dtype != np.float64 or not self.is_contiguous():
+        if not self.is_cuda:
+            r = _generator(generator, self.device).uniform(self.numel(), True)
+            self.buffer[...] = -np.log1p(-r).reshape(self.shape)
+            return self
+        if self.dtype != np.float64 or not self.is_contiguous():
             raise ValueError("Expected contiguous CUDA double precision clocks")
         _generator(generator, self.device).sample(self.numel(), clocks=self)
         return self
@@ -143,17 +161,49 @@ class Matrix(Ordered):
         if a.dtype != (np.complex64 if inverse else np.float32):
             raise ValueError("Expected a single precision mesh")
         if not a.is_cuda:
-            fn = np.fft.irfft2 if inverse else np.fft.rfft2
-            return a.host(
-                fn(a.buffer, s=(r, c), axes=(-2, -1)).astype(np.float32 if inverse else np.complex64)
-            )
+            from scipy import fft
+            # The last Hermitian column makes an odd batch; PocketFFT
+            # rounds vector butterflies differently from the scalar tail.
+            fn = fft.irfft2 if inverse else fft.rfft2
+            return a.host(fn(a.buffer, s=(r, c), axes=(-2, -1), workers=1))
         q = a.gpu
         if getattr(q, "fft", None) is None:
             q.fft = RealFFT(q)
         return q.fft.execute(a, r, c, inverse=inverse)
 
 
+def _line_transform(name):
+    def apply(a, n=None, dim=-1):
+        from scipy import fft
+        return a.host(getattr(fft, name)(a.numpy(), n=n, axis=dim, workers=1))
+    return apply
+
+
+def _volume(a, inverse, shape):
+    if not a.is_cuda:
+        from scipy import fft
+        fn = fft.irfftn if inverse else fft.rfftn
+        return a.host(fn(a.numpy(), s=shape, workers=1))
+    q = a.gpu
+    if getattr(q, "fft", None) is None:
+        q.fft = RealFFT(q)
+    return q.fft.volume(a, tuple(shape), inverse=inverse)
+
+
 class fft:
+    @staticmethod
+    def rfftn(a):
+        return _volume(a, False, a.shape)
+
+    @staticmethod
+    def irfftn(a, s):
+        return _volume(a, True, s)
+
+    rfft = staticmethod(_line_transform("rfft"))
+    irfft = staticmethod(_line_transform("irfft"))
+    fft = staticmethod(_line_transform("fft"))
+    ifft = staticmethod(_line_transform("ifft"))
+
     @staticmethod
     def rfft2(a, s=None):
         return a._plane(a, False, s)

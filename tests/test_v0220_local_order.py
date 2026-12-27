@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 from scipy.spatial import cKDTree
 
 from meridian import MERIDIAN
@@ -163,8 +163,16 @@ def test_sheets_enter_the_start_whole():
     P, u, charts = _strips()
     D, mass = torch.cdist(P, P), torch.ones(len(P), dtype=torch.float64)
     J = torch.eye(len(P), dtype=torch.float64) - 1.0 / len(P)
-    value, vector = torch.linalg.eigh(-0.5 * J @ D.square() @ J)
-    axes = vector[:, -2:] * value[-2:].sqrt()
+    # The largest five eigenvalues tie. Use the same pair of principal
+    # axes as fit(), rather than a thread-dependent pair from LAPACK.
+    from meridian.primitives import burer_monteiro_init
+    axes = burer_monteiro_init(D, mass, init="pca")
+    gram = -0.5 * J @ D.square() @ J
+    top = torch.linalg.eigvalsh(gram)[-1]
+    basis = axes / torch.linalg.vector_norm(axes, dim=0)
+    tol = len(P) * torch.finfo(D.dtype).eps
+    torch.testing.assert_close(basis.T @ basis, torch.eye(2, dtype=D.dtype), rtol=tol, atol=tol)
+    assert torch.linalg.norm(gram @ basis - top * basis) <= tol * top * torch.linalg.norm(basis)
     stress = lambda Z: float((1 - torch.cdist(Z.double(), Z.double()) / D.clamp_min(1e-9)).square().triu(1).mean())
     before, now = stress_layout(D, mass, axes), stress_layout(D, mass, axes, charts)
     twisted = lambda Z: [_mirrored(Z[c * len(u):(c + 1) * len(u)], u) for c in range(6)]
@@ -211,7 +219,8 @@ def test_a_factor_of_the_data_changes_nothing():
 
 def test_ranks_ascend_n3_k1_single_column_mean_around():
     """Direct _ranks.ascend() with N=3, k=1 (single column in around) does not IndexError in mean_around."""
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
     from meridian._ranks import ascend
     Y = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=torch.float32)
     near = torch.tensor([[1], [0], [0]], dtype=torch.int32)

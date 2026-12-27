@@ -5,7 +5,7 @@ import time
 import warnings
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 
 def test_v0180_ood_multi_outlier_median_scale():

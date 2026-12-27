@@ -1,7 +1,7 @@
 """Regression tests for MERIDIAN v0.22.0 operator and memory hardening."""
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian._opt_cuda import _get_driver

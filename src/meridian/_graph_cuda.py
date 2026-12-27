@@ -13,7 +13,7 @@ from . import _arrays as xp
 from ._apart import nearest_first
 from ._opt_cuda import _launch_ex
 from ._list_search import _SCAN, _strict_fp32_matmul, exhaustive_ids, scan_lists
-from .primitives import _bisect_gaussian_shell, calibrate_local_affinities, far_norm_threshold
+from .primitives import far_norm_threshold
 
 MAX_SHELL = 256          # largest neighbour count the fixed-size shared buffers below can hold
 _MIN_LIST = 1024         # mean rows per inverted list at least: with shorter ones launches take longer than distances
@@ -200,23 +200,30 @@ def _squared_distances(X: xp.Tensor, C: xp.Tensor):
     """Blocks (first row, |x - c|^2), subtracted in double precision: groups far from the origin would drown the differences between their centres."""
     C64 = C.double()
     c2 = C64.square().sum(1)
-    step = max(1, (1 << 25) // len(C))
-    _addmm = None
+    # Keep each double distance tile and the resulting scores in cache
+    # on CPU. This does not split any dot product.
+    step = max(1, (1 << (25 if X.device.type == "cuda" else 20)) // len(C))
+    _distance = None
     if X.device.type == "cpu":
-        from ._cpu import addmm_bt as _addmm
+        from ._host.ops import center_distances as _distance
     for a in range(0, len(X), step):
         x = X[a:a + step].double()
         if xp.native() and x.is_cuda:
             from ._native.products import center_distances
 
             yield a, center_distances(x, C64, x.square().sum(1), c2)
-        elif _addmm is None:
+        elif _distance is None:
             yield a, xp.addmm(c2, x, C64.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).float()
         else:
-            yield a, _addmm(c2, x, C64, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).float()
+            yield a, _distance(x, C64, c2)
 
 
 def _nearest_center(X: xp.Tensor, C: xp.Tensor) -> xp.Tensor:
+    if X.device.type == "cpu":
+        from ._host.ops import project_lists
+        result = project_lists(X, C)
+        if result is not None:
+            return result[0]
     return xp.cat([d2.argmin(1) for _, d2 in _squared_distances(X, C)])
 
 
@@ -254,17 +261,22 @@ def distinct_rows(X: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor] | tuple[None, Non
 def merge_rows(x: xp.Tensor, query: xp.Tensor, cand: xp.Tensor, first: int, D: xp.Tensor, I: xp.Tensor) -> None:
     """Merge the rows cand, whose ids start at first, into the lists of squared distances D and ids I of the rows query, whose coordinates are x."""
     k = D.shape[1]
+    if not x.is_cuda:
+        from . import _host
+        if _host.run("merge_rows", (x, query, cand, D, I), (first,)):
+            return
+        from ._search_cpu import merge
+        for b in range(0, len(cand), _TILE):
+            merge(x, query, cand[b:b + _TILE], first + b, D, I)
+        return
     x2 = x.square().sum(1)
     for b in range(0, len(cand), _TILE):
         part = cand[b:b + _TILE]
         c2 = part.square().sum(1)
-        step = max(1, (1 << (25 if x.is_cuda else 21)) // len(part))                    # on the CPU the products stay in the cache
-        _mm = None
-        if x.device.type == "cpu":
-            from ._cpu import mm_bt as _mm
+        step = max(1, (1 << 25) // len(part))
         for a in range(0, len(x), step):
             q = query[a:a + step]
-            if not _launch_ex(_SEARCH, b"merge_nearest", ((x[a:a + step] @ part.T) if _mm is None else _mm(x[a:a + step], part), q, x2[a:a + step], c2, D, I), (len(q), len(part), k, first + b), len(q), 256):
+            if not _launch_ex(_SEARCH, b"merge_nearest", (x[a:a + step] @ part.T, q, x2[a:a + step], c2, D, I), (len(q), len(part), k, first + b), len(q), 256):
                 raise RuntimeError("CUDA kernel launch failed")
 
 
@@ -327,10 +339,19 @@ class ListSearch:
     def merge(self, Q: xp.Tensor, tab: xp.Tensor, D: xp.Tensor, I: xp.Tensor, first_id: int = 0) -> None:
         """Merge the rows of the lists in tab, (len(Q), w), into the squared distances D and ids I of the queries. Row r of X has the id first_id + r."""
         w = tab.shape[1]
-        tab = tab.reshape(-1)
-        by_list = tab.argsort(stable=True)
-        n_query = xp.bincount(tab.long(), minlength=len(self.size)).tolist()
-        rows = xp.div(by_list, w, rounding_mode="floor").to(xp.int32)
+        if not tab.is_cuda:
+            from . import _host
+            if _host.available() and _host.run(
+                "merge_table", (self.X, Q, self.centers, tab.contiguous(), self.ends, D, I), (first_id,)
+            ):
+                return
+            from ._search_cpu import by_list
+            rows, n_query = by_list(tab, len(self.size))
+        else:
+            tab = tab.reshape(-1)
+            by_list = tab.argsort(stable=True)
+            n_query = xp.bincount(tab.long(), minlength=len(self.size)).tolist()
+            rows = xp.div(by_list, w, rounding_mode="floor").to(xp.int32)
         p = 0
         for j, n in enumerate(n_query):
             if n and self.size[j]:
@@ -378,8 +399,6 @@ class ListSearch:
         of a query from the farthest centre of its lists, the error of a squared distance s is at most 4 g s if the row is farther than 3 b from its centre,
         and 16 g b^2 if not.
         """
-        from ._kernels_cpu import run
-
         M, D, wide = len(Q), Q.shape[1], 2 * k
         g = min((D + 6) * xp.finfo(xp.float32).eps, 0.5)
         low, offer = xp.full((M, wide), float("inf")), xp.full((M, wide), -1, dtype=xp.int32)
@@ -396,7 +415,12 @@ class ListSearch:
             unsure[some] = (last < float("inf")) & ~(last - 4.0 * g / (1.0 - g) * xp.maximum(last, 4.0 * b2) > d[:, k - 1])
         again = unsure.nonzero().flatten()
         if len(again):
-            run(b"nearest_in_lists", (self.X.contiguous(), Q.contiguous(), again, tab, self.ends, ids), (len(again), tab.shape[1], k))
+            from . import _host
+            args = self.X.contiguous(), Q.contiguous(), again, tab.contiguous(), self.ends, ids
+            dims = len(again), tab.shape[1], k
+            if not _host.run("nearest_in_lists", args, dims):
+                from ._kernels_cpu import run
+                run(b"nearest_in_lists", args, dims)
         return ids
 
     def _among_all(self, Q: xp.Tensor, k: int) -> tuple[xp.Tensor, xp.Tensor]:
@@ -464,16 +488,44 @@ def probe_knn(X: xp.Tensor, k: int, *, seed: int) -> tuple[xp.Tensor, xp.Tensor,
     N, dev = len(X), X.device
     C = _fit_centers(X, seed)
     L = len(C)
-    lab = _nearest_center(X, C)
+    at_once, wide = max(1, (1 << 27) // N), max(1, (1 << 29) // N)
+    frontier = None
+    if X.device.type == "cpu":
+        # The first mean is compared with +inf, so it cannot stop the
+        # search. Cache the centre order needed for the first doubling
+        # during assignment, within the existing probe table budget.
+        keep = min(L, 2 * _FIRST_LISTS - 1, at_once)
+        from ._host.ops import project_lists
+        result = project_lists(X, C, keep)
+        if result is not None:
+            lab, frontier = result
+            del result
+        else:
+            lab = xp.empty(N, device=dev, dtype=xp.int64)
+            frontier = xp.empty((N, keep), device=dev, dtype=xp.int16)
+            for a, d2 in _squared_distances(X, C):
+                b = a + len(d2)
+                lab[a:b] = d2.argmin(1)
+                d2.scatter_(1, lab[a:b, None], -1.0)
+                frontier[a:b] = d2.topk(keep, dim=1, largest=False, sorted=True).indices.short()
+            del d2
+    else:
+        lab = _nearest_center(X, C)
     order = lab.argsort(stable=True)
     X.copy_(X[order])
     lab = lab[order]
+    if frontier is not None:
+        frontier = frontier[order]
     found = ListSearch(X, lab, C, L)
     D = xp.full((N, k), float("inf"), device=dev)
     I = xp.full((N, k), -1, device=dev, dtype=xp.int32)
 
     def nearest_lists(lo: int, hi: int) -> xp.Tensor:
         """The lo-th to (hi-1)-th nearest lists of every row; the 0-th is its own."""
+        if lo == 0 and hi == 1:
+            return lab.to(xp.int16).unsqueeze(1)
+        if frontier is not None and hi <= frontier.shape[1]:
+            return frontier[:, lo:hi]
         tab = xp.empty((N, hi - lo), device=dev, dtype=xp.int16)
         for a, d2 in _squared_distances(X, C):
             b = a + len(d2)
@@ -483,7 +535,6 @@ def probe_knn(X: xp.Tensor, k: int, *, seed: int) -> tuple[xp.Tensor, xp.Tensor,
     def mean_distance() -> float:
         return sum(float(D[a:a + (1 << 18)].sqrt().sum(dtype=xp.float64)) for a in range(0, N, 1 << 18)) / (float(N) * k)
 
-    at_once, wide = max(1, (1 << 27) // N), max(1, (1 << 29) // N)                      # lists per row in one search and in one table: both take about 1 GB
     done, goal, before = 0, _FIRST_LISTS, float("inf")
     while done < L:
         goal = min(goal, L)
@@ -492,6 +543,9 @@ def probe_knn(X: xp.Tensor, k: int, *, seed: int) -> tuple[xp.Tensor, xp.Tensor,
             for a in range(0, tab.shape[1], at_once):
                 found.merge(X, tab[:, a:a + at_once], D, I)
             done += tab.shape[1]
+            del tab
+            if frontier is not None and done >= frontier.shape[1]:
+                frontier = None
         now = mean_distance()
         if math.isfinite(now) and before - now <= now / k:
             break
@@ -527,26 +581,8 @@ class SharedNeighborGraph:
             from ._calibrate_cuda import affinities
             self.p, self.sigma = affinities(idx, dist, kl, step, reuse_distances)
             return
-        threads = max(64, 64 * math.ceil(k / 64))
-        prof = xp.empty((N, k), device=dev, dtype=xp.int16)
-        for a in range(0, N, step):
-            p = _bisect_gaussian_shell(dist[a:a + step], float(2 * kl))
-            prof[a:a + step] = _encode(p / p.norm(dim=1, keepdim=True).clamp_min(1e-12))
-        P = xp.empty((N, k), device=dev, dtype=xp.int16)
-        S = xp.empty((min(N, step), k), device=dev)
-        self.sigma = xp.empty(N, device=dev)
-        for a in range(0, N, step):
-            d = dist[a:a + step]
-            n = len(d)
-            self._run(b"shared_neighbours", (idx, prof, S), (a, n, k), n, threads)
-            self.sigma[a:a + n] = calibrate_local_affinities(d[:, :kl])[1]
-            top = d.amax(1, keepdim=True)
-            d = xp.where(top > 0, d / xp.where(top > 0, top, xp.ones_like(top)), xp.zeros_like(d)) / S[:n].clamp_min(1e-6).sqrt().sqrt()
-            sharp = calibrate_local_affinities(d[:, :kl])[2]
-            p = _bisect_gaussian_shell(d, float(3 * kl)).mul_(2.0 / 3.0)
-            p[:, :kl].add_(sharp / sharp.sum(1, keepdim=True).clamp_min(1e-12), alpha=1.0 / 3.0)
-            P[a:a + n] = _encode(p)
-        self.p = P
+        from ._calibrate_cpu import affinities
+        self.p, self.sigma = affinities(idx, dist, kl, step)
 
     @classmethod
     @xp.no_grad()
@@ -572,42 +608,59 @@ class SharedNeighborGraph:
             from ._stream import _transpose
             self.ptr, self.rev, self.rev_w = _transpose(None, self.idx, flags=one_way, prob=self.p)
         else:
-            self.ptr, self.rev, self.rev_w = self._reverse_edges(self.idx.view(-1), self.p.view(-1), one_way.view(-1))
+            from ._host.ops import transpose
+            values = xp.arange(1 << 16, dtype=xp.int32).to(xp.int16)
+            half = _encode(0.5 * _decode(values))
+            self.ptr, self.rev, self.rev_w = transpose(self.idx, mask=one_way, codes=self.p, lookup=half)
         return self
+
+    def compact_host(self):
+        """Use the spare bits of each private endpoint for its weight.
+
+        When 20 bits hold every id, the 12 low bits of its code fit in
+        the index and two high nibbles share a byte in a flat side table.
+        With up to 24 address bits one byte stays in each table. Bigger
+        graphs keep ordinary arrays. Each direction keeps all 16 bits.
+        """
+        from . import _host
+        if not _host.available() or self.N > 1 << 24 or self.w.dtype == xp.uint8:
+            return
+        paired = self.N <= 1 << 20
+        outer = (1, (self.N * self.k + 1) // 2) if paired else self.w.shape
+        inner = ((len(self.rev) + 1) // 2,) if paired else self.rev_w.shape
+        upper = xp.empty(outer, device=self.w.device, dtype=xp.uint8)
+        incoming = xp.empty(inner, device=self.rev_w.device, dtype=xp.uint8)
+        args = self.idx, self.w, upper, self.rev, self.rev_w, incoming
+        if _host.run("fold_edges", args, (self.N,)):
+            self.w, self.rev_w = upper, incoming
+
+    @property
+    def host_mask(self):
+        if self.w.dtype != xp.uint8:
+            return None
+        return 0xFFFFF if self.N <= 1 << 20 else 0xFFFFFF
+
+    def host_ids(self, rows, columns):
+        ids = self.idx[rows, columns]
+        return ids if self.host_mask is None else ids & self.host_mask
 
     def _run(self, name, tensors, scalars, blocks, threads):
         fast = name == b"attract"
         if not _launch_ex(_SRC if fast else _SEARCH, name, tensors, scalars, blocks, threads, fast_math=fast):
             raise RuntimeError("CUDA kernel launch failed")
 
-    def _reverse_edges(self, to, p, one_way, step: int = 1 << 25, block: int = 1 << 23):
-        """Edges i -> j that j does not list, grouped by j (sources ascending), built in bounded blocks of targets."""
-        N, k, dev = self.N, self.k, to.device
-        count = xp.zeros(N, device=dev, dtype=xp.int64)
-        for a in range(0, N * k, step):
-            count += xp.bincount(to[a:a + step][one_way[a:a + step]], minlength=N)
-        ptr = xp.zeros(N + 1, device=dev, dtype=xp.int64)
-        ptr[1:] = count.cumsum(0)
-        rev = xp.empty(int(ptr[-1]), device=dev, dtype=xp.int32)
-        rev_w = xp.empty(int(ptr[-1]), device=dev, dtype=xp.int16)
-        j0 = 0
-        while j0 < N:
-            j1 = min(N, max(int(xp.searchsorted(ptr, ptr[j0] + block, right=True)) - 1, j0 + 1))
-            sel = xp.cat([(one_way[a:a + step] & (to[a:a + step] >= j0) & (to[a:a + step] < j1)).nonzero().squeeze(1) + a for a in range(0, N * k, step)])
-            sel = sel[to[sel].argsort(stable=True)]
-            a = int(ptr[j0])
-            rev[a:a + len(sel)] = xp.div(sel, k, rounding_mode="floor").to(xp.int32)
-            rev_w[a:a + len(sel)] = _encode(0.5 * _decode(p[sel]))
-            j0 = j1
-        return ptr, rev, rev_w
-
     @xp.no_grad()
     def patch_weights(self, patch: xp.Tensor, n_patch: int, step: int = 1 << 17, *, keep: bool = False) -> xp.Tensor:
         """Symmetric (n_patch, n_patch) sums of the affinities between patches."""
         W = xp.zeros(n_patch * n_patch, device=patch.device, dtype=xp.float64)
-        for a in range(0, self.N, step):
-            u = patch[a:a + step, None].expand(-1, self.k)
-            W.index_add_(0, (u * n_patch + patch[self.idx[a:a + step].long()]).reshape(-1), _decode(self.p[a:a + step]).reshape(-1).double())
+        if patch.is_cuda:
+            for a in range(0, self.N, step):
+                u = patch[a:a + step, None].expand(-1, self.k)
+                W.index_add_(0, (u * n_patch + patch[self.idx[a:a + step].long()]).reshape(-1), _decode(self.p[a:a + step]).reshape(-1).double())
+        else:
+            from ._host.ops import patch_weights
+            table = _decode(xp.arange(1 << 16, dtype=xp.int32))
+            patch_weights(self.idx, self.p, patch, table, W.view(n_patch, n_patch))
         if not keep:
             self.p = None
         W = W.view(n_patch, n_patch)
@@ -616,6 +669,17 @@ class SharedNeighborGraph:
     @xp.no_grad()
     def _sum(self, power: int, step: int = 1 << 17) -> xp.Tensor:
         """For every row i, sum_j (N p_ij)^power."""
+        if self.idx.device.type == "cpu":
+            from ._host.ops import row_weight
+            table = _decode(xp.arange(1 << 16, dtype=xp.int32)).pow_(power)
+            if self.w.dtype == xp.uint8:
+                from . import _host
+                result = xp.empty(self.N, dtype=xp.float64)
+                args = self.idx, self.w, self.ptr, self.rev, self.rev_w, table, result
+                if not _host.run("folded_sums", args, ()):
+                    raise RuntimeError("Invalid packed graph")
+                return result
+            return row_weight(self.w, self.ptr, self.rev_w, table)
         out = []
         for a in range(0, self.N, step):
             ptr = self.ptr[a:a + step + 1]
@@ -636,7 +700,18 @@ class SharedNeighborGraph:
         """Rows that the affinities hold: sum_j (p_ij / max_j p_ij)^2 at the median row. A kernel of the map with their shape holds as many."""
         if self._held is not None:
             return self._held
-        top = xp.cat([_decode(self.w[a:a + step]).amax(1) for a in range(0, self.N, step)])
+        def codes(start):
+            s = slice(start, start + step)
+            if self.idx.device.type == "cpu" and self.w.dtype == xp.uint8:
+                if self.N <= 1 << 20:
+                    last = min(start + step, self.N)
+                    at = xp.arange(start * self.k, last * self.k, device=self.w.device)
+                    tag = self.w[0, at // 2].int()
+                    high = ((tag >> ((at & 1) * 4)) & 15).view(-1, self.k)
+                    return (high << 12) | ((self.idx[s] >> 20) & 4095)
+                return (self.w[s].int() << 8) | ((self.idx[s] >> 24) & 255)
+            return self.w[s]
+        top = xp.cat([_decode(codes(a)).amax(1) for a in range(0, self.N, step)])
         self._held = max(float((self._sum(2) / top.double().square().clamp_min(1e-30)).median()), 1.0)
         return self._held
 

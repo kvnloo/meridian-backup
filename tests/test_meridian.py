@@ -1,11 +1,11 @@
 """Unit, contract, geodesic unrolling, and OOD novelty tests for MERIDIAN."""
 import os
 import tempfile
-import torch
+import pytest
+torch = pytest.importorskip("torch")
 from scipy.linalg import orthogonal_procrustes
 from meridian.primitives import burer_monteiro_init, fft_cauchy_repulsion_2d
 import numpy as np
-import pytest
 from scipy.stats import spearmanr
 from sklearn.datasets import make_swiss_roll
 from sklearn.metrics import roc_auc_score

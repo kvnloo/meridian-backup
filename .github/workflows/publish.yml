@@ -20,6 +20,11 @@ jobs:
           python -W error -m build --sdist
           python packaging/build_cuda.py
           python -W error -m build --wheel
+      - name: Build Linux CPU wheels from the same sdist
+        run: |
+          docker run --rm -v "$PWD:/checkout" -w /checkout \
+            quay.io/pypa/manylinux_2_28_x86_64:latest \
+            bash packaging/build_manylinux.sh dist/*.tar.gz dist
           twine check --strict dist/*
       - uses: actions/upload-artifact@v4
         with:

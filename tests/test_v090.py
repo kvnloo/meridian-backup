@@ -2,7 +2,7 @@
 import math
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 from scipy import sparse
 from scipy.spatial.distance import cdist
 from scipy.stats import spearmanr

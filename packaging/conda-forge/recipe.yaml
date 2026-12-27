@@ -4,7 +4,7 @@ schema_version: 1
 
 context:
   name: meridian-embed
-  version: "0.24.0"
+  version: "0.25.0"
   python_min: "3.10"
 
 package:
@@ -13,7 +13,7 @@ package:
 
 source:
   url: https://pypi.org/packages/source/${{ name[0] }}/${{ name }}/meridian_embed-${{ version }}.tar.gz
-  sha256: 0f248aa138efca25a7f424e70f9be5a8f2b790b83e05ef7d6fd712efffd50f67
+  sha256: 2aa2f34990a0fc829d42c816769b07d8336ea35c21e6fd867feafb72d26a1f16
 
 build:
   noarch: python
@@ -29,7 +29,6 @@ requirements:
     - python >=${{ python_min }}
     - numpy >=1.24
     - scipy >=1.10
-    - pytorch >=2.1
     - numba >=0.59
 
 tests:

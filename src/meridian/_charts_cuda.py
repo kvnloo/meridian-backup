@@ -524,15 +524,22 @@ def optimize_cuda_3d(z, idx, weights, steps, w_iso=0.0):
                       len(z), 512, fast_math=True)
 
 
+ND_WIDTHS = range(4, 33)  # larger charts use the array solver
+
+
+def nd_source(dim):
+    return _SOURCE_ND_TEMPLATE.replace("__DIM__", str(dim))
+
+
 def optimize_cuda_nd(z, idx, weights, steps, w_iso=0.0):
     d = int(z.shape[2])
-    if not (4 <= d <= 32) or z.shape[1] != 512:
+    if d not in ND_WIDTHS or z.shape[1] != 512:
         return False
     assert idx.shape == weights.shape
     assert idx.dtype == xp.int64 and z.dtype == weights.dtype == xp.float32
     s_t, w_t = _prep_chart_vectors(len(z), z.device, steps, w_iso)
     work_cur = xp.empty_like(z)
     work_rev = xp.empty_like(z)
-    src = _SOURCE_ND_TEMPLATE.replace("__DIM__", str(d))
+    src = nd_source(d)
     return _launch_ex(src, b"chart_nd_nu", (z, work_cur, work_rev, idx, weights, s_t, w_t),
                       (int(idx.shape[-1]),), len(z), 512, fast_math=True)

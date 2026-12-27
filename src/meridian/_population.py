@@ -20,7 +20,7 @@ from . import _arrays as xp
 def _dsum(t: xp.Tensor) -> xp.Tensor:
     if t.is_cuda:
         return t.sum()
-    from ._cpu import det_sum
+    from ._host.ops import det_sum
     return det_sum(t)
 
 
@@ -75,6 +75,12 @@ def compute_patch_moments_x(
             xp.zeros((L,), device=dev, dtype=xp.float64),
         )
     idx_l, W, q, z0 = _moment_basis(X_t, lm_idx, B_vals, L)
+    if X_t.device.type == "cpu":
+        from . import _host
+        if _host.available():
+            z, v = xp.empty_like(z0), xp.empty_like(q)
+            if _host.run("patch_moments", (X_t, idx_l, W, q, z0, z, v), (chunk,)):
+                return z, v, q
     d_sum = xp.zeros((L, D), device=dev, dtype=xp.float64)
     K = int(idx_l.shape[1])
     for a in range(0, N, chunk):
@@ -241,7 +247,7 @@ def _build_single_target(
                 xc = xb.float() - mu_0
                 x2 = (xc * xc).sum(dim=1, keepdim=True)
                 if xb.device.type == "cpu":
-                    from ._cpu import mm_bt
+                    from ._host.ops import mm_bt
                     ac = mm_bt(xc, z_c)
                 else:
                     ac = xc @ z_c.T
@@ -491,7 +497,7 @@ def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray, *, det: bool = False)
     inv_sd = 1.0 / np.sqrt(da)
     Lsym = np.eye(len(da), dtype=np.float64) - (inv_sd[:, None] * Wa) * inv_sd[None, :]
     if det:
-        from ._cpu import det_eigh
+        from ._host.ops import det_eigh
         ev_t, evec_t = det_eigh(xp.as_tensor(Lsym, dtype=xp.float64))
         lam2 = max(0.0, float(ev_t[1].item()))
         v1 = evec_t[:, 1].numpy()
@@ -738,7 +744,7 @@ def build_population_state(
                 xc = xb.float() - mu_0
                 x2 = (xc * xc).sum(dim=1, keepdim=True)
                 if xb.device.type == "cpu":
-                    from ._cpu import mm_bt
+                    from ._host.ops import mm_bt
                     ac0 = mm_bt(xc, z_c)
                 else:
                     ac0 = xc @ z_c.T

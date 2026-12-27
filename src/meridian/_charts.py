@@ -116,7 +116,7 @@ def _graph(x, k, w_iso=0.0, *, out_dim: int | None = None, return_w_iso: bool = 
     if x.is_cuda:
         dots = xp.bmm(x, x.transpose(1, 2))
     else:
-        from ._cpu import mm_bt
+        from ._host.ops import mm_bt
         dots = xp.stack([mm_bt(x[g], x[g]) for g in range(x.shape[0])], dim=0)
     d2, idx = squared_topk(dots, norms, norms, k, diagonal=True)
     d2 = d2.clamp_min_(0)
@@ -169,7 +169,7 @@ def _squared_distance(u, v):
 def _field(weights, q, sources):
     if weights.is_cuda:
         return q * weights.sum(2, keepdim=True) - xp.bmm(weights, sources)
-    from ._cpu import mm_bt
+    from ._host.ops import mm_bt
     proj = xp.stack([mm_bt(weights[g], sources[g].T.contiguous()) for g in range(weights.shape[0])], dim=0)
     return q * weights.sum(2, keepdim=True) - proj
 
@@ -371,7 +371,7 @@ def _refine_group(x, y, shift, scale, k, steps, size, rotations, device, metric=
         if v.is_cuda:
             v_rot = v @ rotation
         else:
-            from ._cpu import mm_bt
+            from ._host.ops import mm_bt
             v_rot = mm_bt(v, rotation.T.contiguous())
         order = _morton(v_rot).argsort(stable=True)
         updated = _solve(u[order].view(-1, size, u.shape[1]), v[order].view(-1, size, out_dim), k, steps, w_iso=w_iso)
@@ -432,7 +432,7 @@ def refine_on_device(
         if rot is None or out.is_cuda:
             v_rot = out if rot is None else (out @ rot)
         else:
-            from ._cpu import mm_bt
+            from ._host.ops import mm_bt
             v_rot = mm_bt(out, rot.T.contiguous())
         keys = _morton(v_rot)
         order = keys.argsort(stable=True)

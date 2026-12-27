@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 from scipy.linalg import orthogonal_procrustes
 from scipy.spatial.distance import cdist
 from sklearn.metrics import roc_auc_score
-import torch
+import pytest
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian.megascale import fit_meridian_megascale

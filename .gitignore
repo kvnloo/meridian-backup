@@ -6,3 +6,4 @@ __pycache__/
 dist/
 build/
 /src/meridian/_native/sm_*.zip
+/src/meridian/_host/*.so

@@ -1,7 +1,7 @@
 """Numerical contracts for the accelerated CPU graph and force."""
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 from scipy.spatial.distance import cdist
 
 from meridian._cpu import Attraction, ivf_knn

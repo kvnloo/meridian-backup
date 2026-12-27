@@ -4,14 +4,14 @@ from __future__ import annotations
 import os
 import tempfile
 import numpy as np
-import pytest
 from scipy import sparse
 from scipy.linalg import orthogonal_procrustes
 from scipy.spatial.distance import cdist
 from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
 from sklearn.neighbors import kneighbors_graph
-import torch
+import pytest
+torch = pytest.importorskip("torch")
 
 import meridian
 from meridian import MERIDIAN, embed_anndata

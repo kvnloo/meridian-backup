@@ -299,20 +299,23 @@ class View:
     def __torch_function__(cls, func, types, args=(), kwargs=None):
         # A caller using the tensor framework on fitted *host* state can
         # view the same NumPy storage, without importing it in a native fit.
-        import torch
+        import sys
+        caller = sys.modules.get("torch")
+        if caller is None:
+            return NotImplemented
 
         def share(obj):
             if isinstance(obj, View):
                 if obj.is_cuda:
                     raise TypeError("Transfer a CUDA array to host explicitly")
-                return torch.from_numpy(obj.buffer)
+                return caller.from_numpy(obj.buffer)
             if isinstance(obj, (tuple, list)):
                 return type(obj)(map(share, obj))
             if isinstance(obj, dict):
                 return {k: share(v) for k, v in obj.items()}
             return obj
 
-        if any(not issubclass(t, (View, torch.Tensor)) for t in types):
+        if any(not issubclass(t, (View, caller.Tensor)) for t in types):
             return NotImplemented
         return func(*share(args), **share(kwargs or {}))
 
@@ -361,6 +364,20 @@ class View:
 
     def new_zeros(self, *s, **kw):
         return self.new_empty(*s, **kw).zero_()
+
+    def new_ones(self, *s, **kw):
+        return self.new_empty(*s, **kw).fill_(1)
+
+    def repeat(self, *size):
+        repeats = shape_of(*size)
+        if len(repeats) < self.ndim or min(repeats, default=0) < 0:
+            raise ValueError("Invalid repetition")
+        if not self.is_cuda:
+            return self.host(np.tile(self.buffer, repeats))
+        shape = (1,) * (len(repeats) - self.ndim) + self.shape
+        out = self.reshape(*(k for n in shape for k in (1, n)))
+        out = out.expand(*(k for pair in zip(repeats, shape) for k in pair))
+        return out.reshape(*(r * n for r, n in zip(repeats, shape)))
 
     def contiguous(self):
         return self if self.is_contiguous() else self.clone()
@@ -445,8 +462,30 @@ class View:
         # Only registered buffers with an independent external lifetime
         # (the host table manager) may be enqueued without waiting.
         if not non_blocking or pinned is None:
+            piggy = (
+                not self.is_cuda
+                and source.is_cuda
+                and q._has_deferred_index
+                and q.planner is None
+                and q._deferred_index_error is not None
+                and q._deferred_index_host is not None
+            )
+            if piggy:
+                checked(
+                    cu.cuMemcpyDtoHAsync(
+                        q._deferred_index_host.ctypes.data,
+                        q._deferred_index_error.data_ptr(),
+                        4,
+                        q.stream.handle,
+                    )
+                )
+                q._has_deferred_index = False
             q.stream.synchronize()
-            if not self.is_cuda and source.is_cuda and q._has_deferred_index:
+            if piggy:
+                if int(q._deferred_index_host.item()):
+                    q._deferred_index_error.zero_()
+                    raise IndexError("Index out of range")
+            elif not self.is_cuda and source.is_cuda and q._has_deferred_index:
                 q.check_index_error()
         return self
 
@@ -454,9 +493,10 @@ class View:
         for x in args:
             if isinstance(x, View):
                 dtype, device = x.dtype, x.device
-            elif isinstance(x, (Place, str, int)) and (
-                not isinstance(x, str) or x.startswith(("cuda", "cpu"))
-            ):
+            elif (
+                isinstance(x, (Place, str, int))
+                and (not isinstance(x, str) or x.startswith(("cuda", "cpu")))
+            ) or (hasattr(x, "type") and getattr(x, "type") in ("cuda", "cpu")):
                 device = x
             else:
                 dtype = x

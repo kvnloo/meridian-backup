@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.24.0)
+# MERIDIAN (meridian-embed 0.25.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -8,7 +8,13 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
 
-In **0.24.0**, eligible Linux `sm_80+` 2-D GPU runs use a native CUDA Driver + cuFFT runtime **without importing PyTorch, Numba, or NVRTC** (installed for CPU, 3-D, `core`, compressed, precomputed, `k>64`). Host RAM drops up to **10.4×** (4,788 → **459 MiB**; **424 MiB** torch-free), first L4 `fit()` runs **4.3×–4.6× faster**, and H100 atlases run **1.29×–1.35× faster** saving 4.38–4.81 GiB.
+In **0.25.0**, MERIDIAN removes PyTorch completely (`numpy`, `scipy`, and `numba` only), adding a C++20/OpenMP CPU accelerator (runtime AVX-512/AVX2/scalar dispatch) and extending native CUDA Driver support to 3-D, `core`, compressed, precomputed, sparse, and `k>64` GPU routes. On matched 8-core CPU, 585k Lung runs **3.4× faster** (47.0 s) with **2.1× less RAM** (1,048 MiB).
+
+![MERIDIAN 0.25.0 PyTorch-free matched 8-core CPU speed/RAM, matched GPU total memory and wide-D speedups, and quality parity](docs/meridian-v025-torchfree-cpu-gpu.png)
+
+*Strictly matched-hardware benchmarks (0.24.0 vs. 0.25.0): Panel A compares 8-core AMD EPYC CPU runs (60k KMNIST time/RAM vs. PaCMAP/openTSNE/UMAP and 585k Lung, no PyTorch); Panel B compares NVIDIA L4/H100 GPU runs with Host + Peak VRAM totals (7.1× faster warm 4096-D `transform()` where cuBLAS is installed); Panel C shows Open-20 and 585k Lung quality parity and L4 controls.*
+
+In **0.24.0**, eligible Linux `sm_80+` 2-D GPU runs moved to a native CUDA Driver + cuFFT runtime without importing PyTorch, Numba, or NVRTC, cutting GPU host RAM up to 10.4× (4,788 → 459 MiB; 424 MiB torch-free) and accelerating first L4 fits 4.3×–4.6×.
 
 ![MERIDIAN 0.24.0 PyTorch-free native GPU host memory reduction, cold-start and atlas speedups, and quality parity](docs/meridian-v024-native-memory.png)
 
@@ -48,9 +54,31 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
 
+## What Changed in 0.25.0 (100% PyTorch-Free CPU + 3-D + GPU, 3.4× Faster 8-Core CPU & Faster Wide-D GPU)
+
+- **PyTorch removed completely (`pyproject.toml`, `src/meridian/_host/`, `_arrays.py`):** Dependencies drop to `numpy>=1.24`, `scipy>=1.10`, and `numba>=0.59`. A `cp311-abi3` C++20/OpenMP CPU accelerator (runtime AVX-512/AVX2/scalar + portable fallback) replaces PyTorch on CPU; 8-arch cubins cover 3-D, 4-D, `core`, compressed, precomputed, sparse, and `k>64` on GPU without NVRTC.
+- **Matched 8-core CPU breakthroughs (AMD EPYC):** 585k Human Lung runs **3.4× faster** (159.5 → **47.0 s**) with **2.1× less RAM** (2,161 → **1,048 MiB**, 0 PyTorch/Numba), cold start drops 109× (0.27 s), and Purity@15 holds (0.9636). On 60k KMNIST 2-D (one cold run each), 0.25.0 takes **22.0 s** / **260 MiB**, ahead of PaCMAP (34.3 s / 464 MiB), openTSNE, and UMAP.
+- **Matched GPU speedups & Total (`Host + Peak VRAM`) memory:** Lazy `ctypes` `libcublas` (where installed, for inner k > 1,024, with fp64 wide-D ranking and native fallback) speeds warm 2k × 4,096 `transform()` **7.1×** (0.356 → **0.0505 s**) and `fit()` **1.47×** (1.704 → **1.163 s**). Faster dispatch also trims warm L4 10k/15.5k/Open-20 and H100 1.3M/14.3M fits.
+- **Seamless migration, `fit_backend_`, & hardening:** `MERIDIAN.load()` decodes pre-0.25.0 PyTorch CPU checkpoints directly without PyTorch installed, `model.fit_backend_` reports `"native"` or `"cpu"` without altering `fit_route_`, streamed GPU `Table`/`Rows` `.is_cuda` and unfitted `partial_fit()` guards are fixed, and Open-20 3-seed quality matches 0.24.0 within <0.001 (0 duplicates).
+
+| Matched-Hardware Benchmark (0.24.0 → 0.25.0) | Hardware | Peak Memory (MiB) | Primary Wall (s) | Repeat / OOS Wall (s) | Quality / Parity |
+|---|---|---:|---:|---:|---|
+| **585k Human Lung (30-D, AB/BA)** | 8-core CPU | 2160.9 → **1048.0** (Host) | 159.53 → **47.00** | 0.309 → **0.188** (tr2k) | Pur 0.9633→**0.9636**, R15 0.2837→0.2830 |
+| **60k KMNIST 2-D (cold, 8-core)** | 8-core CPU | 856.2 → **260.0** (Host) | 37.22 → **21.96** | PaCMAP 34.32s / 464 MiB | Faster & lower RAM than UMAP/openTSNE/PaCMAP |
+| **60k KMNIST 3-D (cold / warm)** | 8-core CPU | 1346.3 → **1046.0** (Host) | 116.41 → 126.26 (cold) | 43.78 → **0.164** (tr10k) | Warm fit 81.94→87.65s, -22% RAM |
+| **L4 10k × 50 (std / wheel-only)** | NVIDIA L4 | 802.7 → **749.7** (405+345) | 2.235 → **1.659** | 1.263 → **1.187** (warm) | Wheel-only 770.2 MiB (425+345), 0 libtorch/nvrtc |
+| **L4 15.5k × 307 (warm 5-rep)** | NVIDIA L4 | 555.8 → **510.9** (Host) | — | 1.441 → **1.346** (warm) | 0 PyTorch imported |
+| **L4 2k × 4096 Wide-D (cuBLAS)** | NVIDIA L4 | 1053.5 → 1836.1 (1229+607) | 2.156 → **2.021** | 0.356 → **0.0505** (tr) | Warm fit 1.704→**1.163 s** (1.47×) |
+| **L4 250k / 250k 50-D Gaussian** | NVIDIA L4 | 1775.7 → 1776.4 (665+1111) | 5.007 → **4.848** | 5.164 → **4.889** (pf) | 0/0 dups, 0.0 drift, alpha_geo 0.0 |
+| **L4 Open-20 (20 sets, 3 seeds)** | NVIDIA L4 | 1649.3 → 1650.9 (Host) | 1.418 → **1.315** (mean) | — | R1 0.7909, R15 **0.6545**, T15 **0.9824**, ARI **0.4164** |
+| **H100 1.3M Mouse Brain (50-D)** | NVIDIA H100 | 4153.4 → 4154.5 (1384+2771) | 6.441 → **5.572** | 5.187 → **5.072** (warm) | 0 PyTorch imported |
+| **H100 14.27M Atlas607 (307-D)** | NVIDIA H100 | 48221.4 → 48895.2 (28498+20397) | 74.579 → **69.890** | — | 1.07× faster (-4.69 s), 0 PyTorch |
+
+*Honest trade-offs: 60k 3-D CPU `fit()` adds +8.5% cold / +7.0% warm (warm 10k `transform()` 0.23 → 0.35 s) while cutting RAM 22% and speeding cold `transform()` 267×. Loading optional `libcublas` for inner dimension k > 1,024 raises total memory on 2k × 4,096 (1,053 → 1,836 MiB) and 14.3M × 307 (47.1 → 47.7 GiB); L4 10k `transform(1k)` shifts 0.030 → 0.035 s.*
+
 ## What Changed in 0.24.0 (PyTorch-Free Native 2-D GPU Runtime & 11× Lower Host RAM)
 
-- **Native CUDA Driver + cuFFT runtime (`src/meridian/_native/`, `_arrays.py`):** Eligible Linux `sm_80+` 2-D GPU calls run on stream-ordered CUDA Driver arrays with precompiled 8-arch cubins (`sm_80..sm_120`) and **zero `torch`/`numba`/`nvrtc` imports**. PyTorch and Numba stay installed for CPU, 3-D, `core`, compressed, precomputed, and `k>64` paths.
+- **Native CUDA Driver + cuFFT runtime (`src/meridian/_native/`, `_arrays.py`):** Eligible Linux `sm_80+` 2-D GPU calls run on stream-ordered CUDA Driver arrays with precompiled 8-arch cubins (`sm_80..sm_120`) and **zero `torch`/`numba`/`nvrtc` imports**. Version 0.24.0 still required PyTorch and Numba for CPU, 3-D, `core`, compressed, precomputed, and `k>64` paths.
 - **Up to 10.4× lower host RAM (`VmHWM`) & 4.6× faster first calls:** Fresh L4 10k × 50 RAM drops 4,788 → **459 MiB** (10.4×; **424 MiB** without PyTorch, 0 `libtorch`/`libnvrtc` mapped). `import` drops 2.60 → **0.018 s** (147×), first `fit()` 10.49 → **2.29 s** (4.6×), first `transform()` 0.981 → **0.029 s** (34×), and first frozen `partial_fit()` 0.821 → **0.213 s** (3.9×).
 - **Faster million-cell H100 atlases & 250k Gaussian stress:** H100 1.3M Brain cold fits drop 13.69 → **5.78 s** (2.37×), warm fits 6.46 → **4.80 s** (1.35×), and RAM 6,641 → **2,159 MiB** (-4.38 GiB). 14.27M Atlas drops 86.71 → **67.16 s** (1.29×) saving 4.81 GiB (32.07 → 27.26 GiB). L4 250k Gaussian `fit()`/`transform()` run 2.43×/3.87× faster with 5.3× less RAM and 0 dups.
 - **Hardening, packaging & 0.0 CPU determinism:** Decoupled `libcufft` from `nvidia-cuda-nvrtc`, deferred sticky GPU index checks, `O(prefix)` large-N permutations (N ≥ 215M), `mmap` pin cleanup, `data_ptr()` graph keys, 0.54 MiB pure source sdist + 8.53 MiB 8-arch CUDA wheel (35.4 s build), single-column `mean_around()` guard, and exact 0.0 CPU T=1/4/8 determinism.
@@ -176,14 +204,13 @@ All five null classes pass with **0 false unrolls**: depth nulls (0/4), row/colu
 
 ![MERIDIAN 0.17.0 streaming and composition-shift benchmark plate](docs/meridian-v017-streaming.png)
 
-### Independent Blind Held-Out Evaluation (0.23.0 Completed)
+### Independent Blind Held-Out Evaluation (0.24.0 Matched-Hardware Completed)
 
-An independent blind benchmark on 20 strictly unseen real cohorts (NVIDIA H100 + AMD EPYC CPU) evaluated **MERIDIAN 0.23.0** against paired live 0.22.0 and 7 incumbent methods:
+An independent blind benchmark on 20 strictly unseen real cohorts evaluated **MERIDIAN 0.24.0** under strictly matched hardware (Track A: 8-core AMD EPYC CPU vs. CPU; Track B: NVIDIA H100 GPU vs. GPU counting Total = Host `VmHWM` + Peak GPU VRAM):
 
-- **Blind `fit()` (20 unseen cohorts):** MERIDIAN 0.23.0 rose from 4/9 to **5/9 strict 95% #1 of 8** (**6/9 #1 mean**, none below #2): strict #1 on Trust@15 (0.9602 vs. openTSNE 0.9565), Recall@15 (0.3647, 19/1/0 vs. 0.22.0), Global Sp (0.8747), DEMaP (0.8246), Centroid Sp (0.8321); #1 mean ARI (0.3145); median 1.62 s, 543.9 MiB VRAM, 0/20 false unrolls.
-- **Blind `transform()` & frozen `partial_fit()`:** `transform()` lifted query-to-reference Recall@15 by **+0.0327** (0.3384 → **0.3712**, 20/0/0 W/T/L, -19.7% VRAM, 0.0000 drift) with 6 significant wins; frozen `partial_fit()` cured 0.22.0's within-query dip (+0.0184 to **0.3044**, 18/0/2 W/T/L) and lifted query-to-reference Recall@15 +0.0134 (0.0000 drift).
-- **Noise & null verification (PASS):** Exact 0.0 CPU T=1/4/8 determinism on 12/12 2-D and 3-D sets, 10/10 `numba==0.60.0` warm-cache passes, 0/0 float32 collisions on 250k/250k 50-D Gaussian `transform()` and frozen `partial_fit()`, and 0 false unrolls across all 5 null classes.
-- **Honest blind caveats on 0.23.0:** GPU host RSS remained ~5.21 GiB median (resolved in 0.24.0), mean sealed `fit()` rose 1.50 → 1.75 s (median ratio 0.98×, 11/0/9), 250k Gaussian `transform()` `radial_ks` rose 0.017 → 0.111 (frozen `partial_fit()` dropped 0.128 → 0.025), and OOS Global Sp shifted -0.0020/-0.0037 vs. 0.22.0 (still above 0.18.0).
+- **Blind accuracy (20 unseen cohorts):** Holds **5/9 strict 95% #1 of 8** (none below #2): Trust@15 (0.9598 vs. openTSNE 0.9565), Recall@15 (0.3642), Global Sp (0.8742), DEMaP (0.8246), Centroid Sp (0.8336); OOS `transform()` 0.3705 Recall@15 (0.0 drift); frozen `partial_fit()` 0.3040 Recall@15 (0.0 drift); 0/0 250k Gaussian dups and 0 false unrolls across all 5 null classes.
+- **Matched H100 GPU vs. GPU (Total = Host + Peak VRAM):** Strict **#1 of 6 GPU methods** on Total Memory (**1,620 MiB** = 569 Host + 1,051 VRAM, 4.35×–5.32× below cuML, AnchorMap GPU, and TorchDR), ties #1 on cold start (2.44 s), and sweeps #1 on 1.3M Brain (5.14 s, 4,129 MiB) and 1M Synth (4.20 s); warm small/mid mean wall (1.52 s) trails cuML UMAP (1.15 s) and AnchorMap GPU (1.43 s).
+- **Matched 8-core CPU vs. CPU (0.24.0 baseline before 0.25.0's C++20 CPU leap):** MERIDIAN 0.24.0 CPU ranked #2 of 8 non-PCA on warm speed (52.0 s mean, 1.31× faster than 8-thread UMAP 68.3 s) and #4 on RAM (1,187 MiB, trailing AnchorMap CPU 14.7 s / 977 MiB and PaCMAP 722 MiB because 0.24.0 imported PyTorch on CPU — directly eliminated in 0.25.0).
 
 ## 71-Dataset Benchmark — 0.21.0 vs. 0.22.0 (15 Methods, NVIDIA H100)
 
@@ -213,12 +240,18 @@ An independent blind benchmark on 20 strictly unseen real cohorts (NVIDIA H100 +
 ## Quick Start
 
 ```bash
-# CPU (installs the unified every-row CPU solver; GPU machines without cuda-bindings also use CPU)
+# CPU
 pip install meridian-embed
 
-# Recommended on NVIDIA GPUs (enables native CUDA kernels & full speed/VRAM scaling)
+# NVIDIA Ampere or newer on Linux, with a compatible driver
 pip install "meridian-embed[cuda]"
 ```
+
+New fits, projections and updates use NumPy, SciPy and Numba, not PyTorch. Linux x86-64 wheels include compiled CPU kernels that detect the processor at run time. Other installations use the portable implementation, which compiles its kernels on first use. Both use the same estimator options. Use `device="cpu"` to keep an operation on the host.
+
+The CUDA extra installs cuFFT (`nvidia-cufft-cu12`); precompiled Linux wheels already bundle 8-arch cubins (`sm_80..sm_120`) covering 2-D, 3-D, 4-D, `core`, compressed, precomputed, sparse, and `k>64` routes without NVRTC at runtime (if `libcublas` is also installed, inner products with `k > 1,024` use it automatically). Automatic device selection falls back to CPU if no supported GPU is present.
+
+Legacy pre-0.25.0 PyTorch CPU checkpoints load directly in `MERIDIAN.load()` without PyTorch installed; calling `model.save(...)` rewrites them in the native format.
 
 ```python
 from meridian import MERIDIAN

@@ -1,7 +1,7 @@
 """Numerical and lifecycle contracts for the streaming coarse/fine solver."""
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian._atlas import AtlasIndex

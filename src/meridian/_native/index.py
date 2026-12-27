@@ -249,6 +249,13 @@ def _along(x, dim, index, src=None, op=-1, vector=False):
             raise IndexError("Expected a vector")
         shape = list(x.shape)
         shape[dim] = len(index)
+        if (not x.is_cuda and op == 1 and dim == 0 and isinstance(src, View)
+                and not src.is_cuda and tuple(shape) == src.shape
+                and not np.may_share_memory(x.buffer, src.buffer)
+                and not np.may_share_memory(x.buffer, index.buffer)):
+            from .. import _host
+            if _host.invoke("add_rows", (x.buffer, index.buffer, src.buffer)):
+                return x
         pos = [1] * x.ndim
         pos[dim] = len(index)
         index = index.reshape(pos).expand(shape)

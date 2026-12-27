@@ -1,6 +1,6 @@
 """Regression and exactness tests for query-time inverted-list selection."""
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian._graph_cuda import ListSearch
 

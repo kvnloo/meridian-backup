@@ -93,7 +93,7 @@ def relax(Y: xp.Tensor, y: xp.Tensor, field, source: xp.Tensor, to: xp.Tensor, w
         if not _launch_ex(_SRC, b"relax", (Y, y, spare, start, to, weight, field.Phi_flat, field.Fx_flat, field.Fy_flat, among, m, v, Z[epoch:], moved[epoch:]),
                           (M, N, G, int(field.core), *field.corner, field.h, float(field.Z_ref_ref + own), pull * (2.0 if epoch <= together else 1.0), push, tail, b1, b2,
                            1.0 / (1.0 - b1 ** max(epoch, 1)), 1.0 / (1.0 - b2 ** max(epoch, 1)), rate(epoch) if epoch else 0.0, cap), (M + 127) // 128, 128, fast_math=True):
-            raise RuntimeError("MERIDIAN needs cuda-bindings to add rows to a map on a GPU")
+            raise RuntimeError("MERIDIAN needs the CUDA driver runtime to add rows to a map on a GPU")
         if not epoch:
             continue
         y, spare = spare, y

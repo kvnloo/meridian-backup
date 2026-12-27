@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 
@@ -97,9 +97,11 @@ def test_a_fit_on_the_cpu_repeats_exactly_and_for_any_number_of_threads():
     assert np.array_equal(a, b)
 
 
-def test_fits_call_every_kernel_with_the_types_that_it_declares():
-    """Otherwise it is compiled twice, the second time not ahead of the first fit."""
+def test_fits_call_every_kernel_with_the_types_that_it_declares(monkeypatch):
+    """Exercise the JIT explicitly, even with the optional CPU extension installed."""
+    from meridian import _host
     from meridian._kernels_cpu import _needed
+    monkeypatch.setattr(_host, "_accelerator", None)
     rng = np.random.default_rng(0)
     t = 1.5 * np.pi * (1 + 2 * rng.random(2000))
     far = _groups(5000)
