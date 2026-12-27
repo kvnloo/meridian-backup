@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.27.1 — 2026-12-27
+
+### Fixed
+- **Scale-invariant OOD novelty & support calibration across heteroscedastic references (`src/meridian/ood.py`, `src/meridian/_incremental.py`, fixing [#37](https://github.com/openevidence/meridian/issues/37) reported by Sergei Pond):**
+  - Removed the global `log_scale` term from `fit_ood_state()`, `score_ood()`, and `_merge_ood_state_append()`, scoring novelty purely by dimensionless local isolation `(log(d_q / scale_q) - med) / MAD` with shell-weighted local spacing `scale_q`.
+  - On heteroscedastic references (e.g., 70% tight `sigma=0.5` + 30% diffuse `sigma=2.5` in 30-D), global MAD over `log_scale` collapsed onto the tight cluster's internal spread and penalized in-distribution diffuse queries above 15-sigma OOD queries near the tight cluster. Removing `log_scale` restores exact invariance to local cluster density and spread with zero new constants (open non-derived constants remain 9).
+  - **Paired 0.27.0 → 0.27.1 wheel verification:**
+    - Issue #37 5-seed reproducer (diffuse ID vs. 15-sigma OOD): AUROC 0.0000 → **1.0000** (support AUROC 0.0000 → **0.9997**), diffuse support 0.7873 → **0.9438**, 15-sigma OOD support 0.9953 → **0.0000** (L4 GPU: AUROC 0.0000 → **1.0000**, OOD support 0.9953 → **0.0000**).
+    - Swept heteroscedastic references (ratios 2–10×, splits 30/70–90/10, Euclidean & cosine): AUROC 0.5000 → **1.0000** across all 7/7 configs, OOD support 0.9679 → **0.0000**.
+    - Rare 5% reference subpopulation (`n=50`) vs. OOD: AUROC 0.0000 → **1.0000**, rare support 0.3219 → **0.9866**, OOD support 0.5367 → **0.0000**.
+    - Heteroscedastic `partial_fit()` append: AUROC 0.0000 → **1.0000**, diffuse support 0.8251 → **0.9484**, OOD support 0.9986 → **0.0000**.
+    - Real held-out-class OOD stays strong: ERR11447898 PBMC cosine B cells 0.9944 / Monocytes 0.9935; `load_digits` 10-class mean 0.9777; uniform 30-D 5-sigma Gaussian 0.9425 → **0.9436**; Student-t (`df=3`) 1.0000.
+  - **Backward compatibility:** Pre-0.27.1 checkpoints containing legacy `st_s` in `_ood_state` remain bit-identical on reload and continue to support `partial_fit()` appends without error.
+
+### Verification
+- Added `tests/test_issue37_heteroscedastic_ood.py` (fails 8/9 on 0.27.0, passes 9/9 on 0.27.1); clean-venv `sdist[dev]` zero-`torch` pytest passes 82/82; compiled `cp311-abi3[dev]` zero-`torch` pytest passes 136/136; `numba==0.60.0` AVX-512 passes 72/72; zero-`torch`/zero-NVRTC L4 pytest passes 78/78; `twine check --strict`, `abi3audit --strict`, exact 0.0 `T=1/4/8` CPU determinism, and installed-wheel five-class null suite pass on CPU (14.85 s, 375 MiB) and CUDA (9.50 s, 511 MiB).
+
 ## 0.27.0 — 2026-12-27
 
 ### Added & Improved

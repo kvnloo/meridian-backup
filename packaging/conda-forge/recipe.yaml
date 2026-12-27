@@ -4,7 +4,7 @@ schema_version: 1
 
 context:
   name: meridian-embed
-  version: "0.27.0"
+  version: "0.27.1"
   python_min: "3.10"
 
 package:
@@ -13,7 +13,7 @@ package:
 
 source:
   url: https://pypi.org/packages/source/${{ name[0] }}/${{ name }}/meridian_embed-${{ version }}.tar.gz
-  sha256: 947e4df0d9b033473ba1f4a8e1673092870dc979b5b25cb3e7da29c0b1966bac
+  sha256: c5b021bc3397f8539f77b24ded219dc6e0965a891decd9fb135f0305a86ac64d
 
 build:
   noarch: python

@@ -1,4 +1,4 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.27.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.27.1)
 
 MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is an explicit audit of the principal fixed constants in `v0.16.1` (31 swept, derived, structural, edge-case, or opt-in; 21 documented without full 0.5×/2× GPU sweeps (including `perp_init` and `eps = 1e-6`), 13 of them medium-severity).
 
@@ -35,6 +35,9 @@ MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same
 - Chart optimizer internals: log-Newton bandwidth solver (6 iterations, tol `0.02`, deriv floor `0.15`, step clamp `±2.5`), energy-distance weight `0.25`, momentum `0.8/0.2`, RMS `0.95/0.05`, quadratic step decay `1 - (t / steps_c)^2`.
 
 ## 6. Online `transform()` & OOD Diagnostics (`ood.py`)
+
+### Scale-invariant local-isolation novelty (`fit_ood_state`, `score_ood`, `_merge_ood_state_append` — updated in `v0.27.1`)
+- Novelty is pure dimensionless local isolation `(log(d_q / scale_q) - med) / MAD` with shell-weighted `scale_q` and zero global `log_scale` term (retaining backward-compatible scoring when loading pre-`0.27.1` checkpoints that include `st_s`). Adds zero constants; open non-derived constants remain 9.
 
 ### Where the reference is every fitted row (`FinishedMap.place` in `_place.py`)
 A new row goes to the place where it keeps the most of its k nearest fitted rows, the maximum of `sum_j w_j I(k, k; 1 / (1 + |y - y_j|^2 / R_j^2))`: the chance that it lies among the k nearest rows of neighbour j on the map, whose disc of k rows has the radius `R_j`. The regularised beta function is evaluated as `erfc` of the logarithm. From there a chart of the map, the linear regression of places on features over the `2 k` nearest fitted rows, moves the row as far as its features tell.

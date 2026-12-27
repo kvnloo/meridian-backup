@@ -48,17 +48,15 @@ def fit_ood_state(
 ) -> dict:
     """Calibrate novelty on the reference's own leave-one-out neighbour distances.
 
-    Two statistics, both read off the neighbour graph that already exists:
+    Novelty measures dimensionless local isolation directly off the existing k-NN graph:
 
-        scale_i     = mean over i's neighbours j of d_j      (how sparse is the neighbourhood)
-        isolation_i = d_i / scale_i                          (how far is i from it, relative to that)
+        scale_i     = shell-weighted mean over i's neighbours j of d_j  (local neighbourhood spacing)
+        isolation_i = d_i / scale_i                                     (how far i stands from its neighbours)
 
-    with d_i the mean distance from i to its k nearest reference rows. Their logarithms are
-    close to uncorrelated across the reference (|r| < 0.2 on every benchmark), and their
-    product is the plain k-NN distance d_i. Novelty standardizes each by its own reference
-    median and spread and adds them, so that a sparse neighbourhood and a point standing
-    apart from its neighbourhood count as two separate, equally weighted pieces of evidence;
-    the plain distance instead weights each by how widely it happens to vary in the reference.
+    with d_i the mean distance from i to its k nearest reference rows. Standardizing
+    log(isolation_i) by its reference median and MAD is invariant to arbitrary local density
+    or variance differences across reference subpopulations, so queries drawn from a naturally
+    spread-out or rare reference cluster are not penalized relative to a tight cluster.
 
     For the places of new rows the state also holds how many rows have each row among their k nearest (listed), and how far its own k nearest reach (d_far).
     """
@@ -83,16 +81,13 @@ def fit_ood_state(
             scale = xp.where(has, raw_scale, d_ref).clamp_min(1e-12)
             d_far = xp.where(valid, ref_knn_dists, xp.zeros_like(ref_knn_dists)).amax(dim=1)
             listed = xp.bincount(ref_knn_idx[valid].long(), minlength=len(d_ref))
-        log_scale = xp.log(scale)
         log_iso = xp.log(d_ref / scale)
-        st_s = _robust_scale(log_scale)
         st_i = _robust_scale(log_iso)
-        nov_self = (log_scale - st_s[0]) / st_s[1] + (log_iso - st_i[0]) / st_i[1]
+        nov_self = (log_iso - st_i[0]) / st_i[1]
         return {
             "d_ref": d_ref.detach().cpu(),
             "d_far": d_far.detach().cpu(),
             "listed": listed.to(xp.float32).cpu(),
-            "st_s": st_s,
             "st_i": st_i,
             "null": nov_self.sort().values.detach().cpu(),
             "spread": _robust_scale(nov_self)[1],
@@ -136,15 +131,18 @@ def score_ood(
             raw_sc = (ood_dev_state["d_ref"][q_idx] * _shell_weights(q_dists, valid)).sum(dim=1)
             scale = xp.where(has, raw_sc, xp.full_like(raw_sc, med_ref)).clamp_min(1e-12)
             k_pow = cnt.clamp_min(1.0)
-        st_s, st_i = ood_dev_state["st_s"], ood_dev_state["st_i"]
-        log_scale = xp.log(scale)
+        st_i = ood_dev_state["st_i"]
         ratio = d_q / scale
         log_iso = xp.where(
             xp.isfinite(ratio) & (ratio > 0),
             xp.log(ratio),
-            xp.log(d_q) - log_scale,
+            xp.log(d_q) - xp.log(scale),
         )
-        novelty = (log_scale - st_s[0]) / st_s[1] + (log_iso - st_i[0]) / st_i[1]
+        novelty = (log_iso - st_i[0]) / st_i[1]
+        st_s = ood_dev_state.get("st_s")
+        if st_s is not None:
+            # Preserve rank calibration against the stored null for pre-0.27.1 checkpoints.
+            novelty = (xp.log(scale) - st_s[0]) / st_s[1] + novelty
 
         # Chance a score larger than k independent reference scores
         # would be at least this surprising. Averaged over a continuous

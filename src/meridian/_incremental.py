@@ -11,7 +11,7 @@ from ._metrics import preprocess_fit, preprocess_transform, validate_metric
 from ._place import FinishedMap
 from ._ranks import join
 from ._relax import at_rest, relax
-from .ood import fit_ood_state
+from .ood import _shell_weights, fit_ood_state
 from .primitives import (
     robust_quantile_bounds,
     build_soft_barycenter_weights,
@@ -91,21 +91,26 @@ def _merge_ood_state_append(
         listed += xp.bincount(idx.reshape(-1), minlength=len(listed))
         listed[n_old:] += ((idx < n_old) & (new_knn_dists < d_far_all[idx])).sum(dim=1)
 
-        scale_new = d_ref_all[idx].mean(dim=1).clamp_min(1e-12)
-        st_s, st_i = ood_state["st_s"], ood_state["st_i"]
-        nov_new = (xp.log(scale_new) - st_s[0]) / st_s[1] + (xp.log(d_ref_new / scale_new) - st_i[0]) / st_i[1]
+        scale_new = (d_ref_all[idx] * _shell_weights(new_knn_dists)).sum(dim=1).clamp_min(1e-12)
+        st_i = ood_state["st_i"]
+        nov_new = (xp.log(d_ref_new / scale_new) - st_i[0]) / st_i[1]
+        st_s = ood_state.get("st_s")
+        if st_s is not None:
+            nov_new = (xp.log(scale_new) - st_s[0]) / st_s[1] + nov_new
         null_all = xp.cat([ood_state["null"].to(dev), nov_new], dim=0).sort().values
         med = float(xp.median(null_all).item())
         spread = max(float((1.4826 * xp.median(xp.abs(null_all - med))).item()), 1e-6)
-        return {
+        out = {
             "d_ref": d_ref_all.detach().cpu(),
             "d_far": d_far_all.detach().cpu(),
             "listed": listed.detach().cpu(),
-            "st_s": st_s,
             "st_i": st_i,
             "null": null_all.detach().cpu(),
             "spread": spread,
         }
+        if st_s is not None:
+            out["st_s"] = st_s
+        return out
 
 
 class _FrozenRefField2D:

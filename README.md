@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.27.0)
+# MERIDIAN (meridian-embed 0.27.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -7,6 +7,8 @@
 https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
+
+In **0.27.1**, out-of-distribution novelty and `in_dist_support` (`ood.py`, `_incremental.py`) become scale-invariant across heteroscedastic references and rare clusters (fixing [#37](https://github.com/openevidence/meridian/issues/37), lifting diffuse-vs-OOD AUROC 0.000 → **1.000** and 15σ OOD support 0.995 → **0.000** with zero new constants).
 
 In **0.27.0**, compiled C++20/OpenMP 3-D spatial kernels, worker-streamed host charts, and batched diagnostic reductions speed 8-core CPU 3-D fits **2.2×–3.1×** (60k 3-D in **36.7 s**, **1.78×** less RAM), accelerate 6-diagnostic queries **3.0×–4.2×**, cut 60k 2-D peak RAM **1.44×** (**229 MiB**), load **zero** Numba/LLVM/PyTorch on compiled CPU runs, and keep **bit-exact SHA-256 parity**.
 
@@ -65,6 +67,24 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 ![MERIDIAN 0.18.0 full-row CUDA megascale comparison](docs/meridian-v018-real-maps.png)
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
+
+## What Changed in 0.27.1 (Scale-Invariant OOD Calibration — Issue #37)
+
+- **Pure dimensionless local-isolation novelty (`ood.py`, `_incremental.py`):** Removes the global `log_scale` term from `fit_ood_state()`, `score_ood()`, and `_merge_ood_state_append()`, scoring novelty strictly from shell-weighted `log(d_q / scale_q)` so diffuse or rare reference clusters are not penalized ([#37](https://github.com/openevidence/meridian/issues/37)); adds zero constants (9 open).
+- **Backward checkpoint compatibility:** Pre-0.27.1 saved checkpoints whose `_ood_state` carries legacy `st_s` still load, score bit-identically against their stored reference null, and support `partial_fit()` appends without error.
+
+| Matched-Hardware OOD & Runtime Check (0.27.0 → 0.27.1) | Hardware | Novelty AUROC | In-Dist Support | OOD Support | Runtime / Peak Mem |
+|---|---|---:|---:|---:|---|
+| **Issue #37 5-seed Diffuse vs. 15σ OOD** | 8-core CPU | 0.0000 → **1.0000** | 0.7873 → **0.9438** | 0.9953 → **0.0000** | 100% OOD < 0.90 |
+| **Swept Heteroscedastic (7 configs, Euc+Cos)** | 8-core CPU | 0.5000 → **1.0000** | 0.8924 → **0.9434** | 0.9679 → **0.0000** | r = 2–10×, 30/70–90/10 |
+| **Rare 5% Reference Subpop (n=50) vs. OOD** | 8-core CPU | 0.0000 → **1.0000** | 0.3219 → **0.9866** | 0.5367 → **0.0000** | 3% rare < 0.90 |
+| **Heteroscedastic Incremental Append** | 8-core CPU | 0.0000 → **1.0000** | 0.8251 → **0.9484** | 0.9986 → **0.0000** | Frozen ref append |
+| **Real PBMC Cosine Holdout (B cells / Mono)** | 8-core CPU | 0.9999 → 0.9944 | 0.9359 → **0.9367** | 0.0065 → 0.0768 | Mono 0.9935 AUROC |
+| **Real Digits 10-Class Holdout Mean** | 8-core CPU | 0.9835 → 0.9777 | — | — | Uniform 30-D 5σ 0.9436 |
+| **CPU8 10k × 50 Fit / Diag / VmHWM Parity** | 8-core CPU | — | — | — | 1.019 → **1.011 s** / 292.8 MiB |
+| **L4 GPU Issue #37 & 10k × 50 Parity** | NVIDIA L4 | 0.0000 → **1.0000** | 0.7647 → **0.9234** | 0.9953 → **0.0000** | 0.376 s / 635.8 MiB (231 VRAM) |
+
+*Note: All OOD and runtime rows compare installed 0.27.0 vs. 0.27.1 wheels on the same hardware (zero PyTorch; zero NVRTC/cuBLAS on L4). Minor 0.0007–0.0058 real-class AUROC differences on PBMC/digits reflect removing global density weighting so diffuse real subpopulations stay calibrated; five-class null controls pass with 0 false unrolls on CPU and CUDA.*
 
 ## What Changed in 0.27.0 (Zero-JIT Compiled 3-D CPU, 3–4× Faster Diagnostics & Streamed Host Charts)
 
