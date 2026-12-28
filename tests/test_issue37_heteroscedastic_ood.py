@@ -189,3 +189,52 @@ def test_precomputed_edgeless_and_valid_mask_ood():
     assert float(res["in_dist_support"][1]) == 0.0
     assert float(res["novelty"][1]) > float(m._ood_state["null"][-1].item())
     assert float(res["in_dist_support"][0]) > 0.5
+
+
+def test_duplicate_majority_zero_distance_graph_does_not_collapse_mad():
+    """Direct/precomputed graphs with >=50% exact-zero rows must not collapse MAD to 1e-6."""
+    import meridian._arrays as xp
+    from meridian.ood import score_ood
+
+    rng = np.random.default_rng(0)
+    n, k = 400, 15
+    idx = np.zeros((n, k), dtype=np.int64)
+    d = np.zeros((n, k), dtype=np.float32)
+    for i in range(300):
+        idx[i] = (np.arange(1, k + 1) + i) % 300
+        d[i] = 0.0
+    for i in range(300, 400):
+        idx[i] = 300 + ((np.arange(1, k + 1) + i) % 100)
+        d[i] = rng.uniform(0.9, 1.1, k)
+    st = fit_ood_state(xp.as_tensor(idx, dtype=xp.long), xp.as_tensor(d, dtype=xp.float32))
+    assert st["st_i"][1] > 1e-3, f"MAD collapsed under 75% zero-distance ties: {st['st_i']}"
+    qi = xp.as_tensor(np.tile(np.arange(300, 300 + k), (40, 1)), dtype=xp.long)
+    qd_id = xp.as_tensor(rng.uniform(0.9, 1.1, (20, k)).astype(np.float32))
+    qd_oo = xp.as_tensor(np.full((20, k), 10.0, dtype=np.float32))
+    nov, sup = score_ood(qi, xp.cat([qd_id, qd_oo], dim=0), st)
+    nov_np, sup_np = nov.numpy(), sup.numpy()
+    auc = float(roc_auc_score(np.concatenate([np.zeros(20), np.ones(20)]), nov_np))
+    assert auc == 1.0
+    assert float(sup_np[:20].mean()) > 0.85
+    assert float(sup_np[20:].mean()) < 0.05
+
+
+def test_extreme_float32_scale_ratio_stays_finite_in_fit_score_and_append():
+    """Extreme 1e35 / 1e-5 float32 distance ratios must not overflow log_iso to +inf."""
+    import meridian._arrays as xp
+    from meridian.ood import score_ood
+
+    n, k = 60, 10
+    idx = np.tile(np.arange(k, dtype=np.int64), (n, 1))
+    for i in range(k):
+        idx[i, i] = k + i
+    d = np.full((n, k), 1e-5, dtype=np.float32)
+    d[30:] = 1e35
+    st = fit_ood_state(xp.as_tensor(idx, dtype=xp.long), xp.as_tensor(d, dtype=xp.float32))
+    assert np.all(np.isfinite(st["null"].numpy()))
+    d_new = np.full((5, k), 1e35, dtype=np.float32)
+    idx_new = np.tile(np.arange(k, dtype=np.int64), (5, 1))
+    st2 = _merge_ood_state_append(st, xp.as_tensor(idx_new, dtype=xp.long), xp.as_tensor(d_new, dtype=xp.float32))
+    assert np.all(np.isfinite(st2["null"].numpy()))
+    nov, sup = score_ood(xp.as_tensor(idx_new, dtype=xp.long), xp.as_tensor(d_new, dtype=xp.float32), st)
+    assert np.all(np.isfinite(nov.numpy())) and np.all(np.isfinite(sup.numpy()))

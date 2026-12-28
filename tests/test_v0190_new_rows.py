@@ -116,7 +116,7 @@ def _by_definition(X, Y, x, idx, d, s, listed, k, r2, steps, own=None):
         S = np.linalg.solve(G + ridge * np.eye(m), V)
         off = y - h @ Y[near]
         rest = ridge * S.T @ V @ np.linalg.solve(C + 1e-4 * np.trace(C) * np.eye(2), off)                      # what the regression leaves unexplained of y itself
-        told = 1 / (1 + e.min() ** 2 * (h**2).sum() / np.trace(G))
+        told = 1 / math.hypot(1.0, e.min() * math.sqrt((h**2).sum() / np.trace(G)))
         fade = (1 - share) * told
         places.append(share * origin + (1 - share) * (y + told * (S.T @ (A @ (x[q] - h @ X[near])) + rest - off)))
         slopes.append(fade**2 * S.T @ G @ S)

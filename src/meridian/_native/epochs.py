@@ -170,17 +170,21 @@ class Mesh:
     def plan(self, y, steps):
         p = self.push
         self.outside = p.geometry(y)
-        owner, self.updates = p.plan()
+        owner, updates = p.plan()
         if owner != self.owner:
             steps.clear()
             self.owner = owner
-        return p.G, p.near, p.nc, self.updates
+        if updates:
+            p.mesh.refresh(updates[0])
+            if p.outer is not None:
+                p.outer.refresh(updates[1])
+        return p.G, p.near, p.nc, p.outer is not None
 
     def __call__(self, y, renew):
         from .direct import rescale, remember
         p = self.push
         rescale(p.charge, self.z)
-        total = p.field(y, self.outside, True, True, updates=self.updates)
+        total = p.field(y, self.outside, True, True, updates=())
         remember(p, self.z, total, renew)
         return p.grad, total
 
@@ -251,6 +255,8 @@ def solve(y, graph, links, push, scales, order, moves, vel, gain, near, near_mas
             order.targets.root = root
     finally:
         epochs.clear()
+        if hasattr(push, "_coarse"):
+            push._coarse = None
 
 
 class _SpatialRanks:

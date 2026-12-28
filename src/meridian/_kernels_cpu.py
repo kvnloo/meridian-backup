@@ -1867,26 +1867,40 @@ def row_distances(x: f2, X: f2, ids: n2, out: d2, pairs: n, N: n, k: n, D: n, at
 
 
 @njit(cache=True, parallel=True, error_model="numpy")
-def row_products(x: f2, X: f2, ids: n2, weight: f2, reach: f1, out: f3, M: n, N: n, k: n, first: n, D: n, at: n, to: n, down: n, across: n):
+def row_products(x: f2, X: f2, ids: n2, weight: f2, reach: f1, scale_x: f1, out: f3, M: n, N: n, k: n, first: n, D: n, at: n, to: n, down: n, across: n):
     wide, blocks = 256, (M + 15) // 16
     for block in prange(blocks):
         u = np.empty((k + 1, wide), F)
         for i in range(16 * block, min(16 * block + 16, M)):
-            twice = F(2.0) / reach[i]
+            twice_q = F(2.0) / reach[i]
+            twice_x = F(2.0) / scale_x[i]
+            best, bw = 0, weight[i, 0]
+            for a in range(1, k):
+                if weight[i, a] > bw:
+                    bw, best = weight[i, a], a
+            jb = ids[i, best]
+            anc = X[jb] if jb < N else x[jb - N]
             out[i] = F(0.0)
             for b in range(0, D, wide):
                 m = min(wide, D - b)
-                u[k] = F(0.0)
+                for c in range(m):
+                    u[k, c] = F(0.0)
                 for a in range(k):
+                    if a == best:
+                        continue
                     j, w = ids[i, a], weight[i, a]
                     v = X[j] if j < N else x[j - N]
                     for c in range(m):
-                        u[a, c] = (F(0.5) * v[b + c] - F(0.5) * x[first + i, b + c]) * twice
-                        u[k, c] -= w * u[a, c]
+                        u[k, c] += w * (F(0.5) * v[b + c] - F(0.5) * anc[b + c])
                 for a in range(k):
-                    h = np.sqrt(weight[i, a])
+                    j, h = ids[i, a], np.sqrt(weight[i, a])
+                    v = X[j] if j < N else x[j - N]
                     for c in range(m):
-                        u[a, c] = h * (u[a, c] + u[k, c])
+                        rel = F(0.0) if a == best else (F(0.5) * v[b + c] - F(0.5) * anc[b + c])
+                        u[a, c] = h * ((rel - u[k, c]) * twice_x)
+                for c in range(m):
+                    u[k, c] = ((F(0.5) * x[first + i, b + c] - F(0.5) * anc[b + c]) - u[k, c]) * twice_q
+                for a in range(k):
                     for e in range(a + 2):
                         q, s = k if e > a else e, F(0.0)
                         for c in range(m):
@@ -1900,7 +1914,7 @@ def row_products(x: f2, X: f2, ids: n2, weight: f2, reach: f1, out: f3, M: n, N:
 # The Cholesky recurrences use each rounded update on the next row.
 # Preserve that order both at first compilation and when loading the cache.
 @njit(cache=True, parallel=True, error_model="numpy")
-def chart(products: f3, weight: f2, reach: f1, near: f1, Y: f2, ids: n2, origin: f2, copy: f1, out: f2, gram: f3, M: n, k: n, dim: n):
+def chart(products: f3, weight: f2, reach: f1, scale_x: f1, near: f1, Y: f2, ids: n2, origin: f2, copy: f1, out: f2, gram: f3, M: n, k: n, dim: n):
     blocks = (M + 63) // 64
     for turn in prange(blocks):
         block = turn * _MIX % blocks if blocks % _MIX else turn
@@ -1938,7 +1952,9 @@ def chart(products: f3, weight: f2, reach: f1, near: f1, Y: f2, ids: n2, origin:
                 w[:] = F(0.0)
             ridge, own, away = trace * squares, F(1.0) - copy[i], near[i] / reach[i]
             flat = not ridge > F(1.17549435e-38) or not np.isfinite(ridge)
-            share = F(0.0) if flat else F(1.0) / (F(1.0) + away * away * squares / trace)
+            ratio = F(scale_x[i] / reach[i])
+            share_step = F(0.0) if flat else F(1.0 / math.hypot(float(ratio), float(away) * math.sqrt(float(squares) / float(trace))))
+            share = F(ratio * share_step)
             if flat:
                 for c in range(dim):
                     out[i, c] = copy[i] * origin[i, c] + own * out[i, c]
@@ -1950,12 +1966,13 @@ def chart(products: f3, weight: f2, reach: f1, near: f1, Y: f2, ids: n2, origin:
             _factor(G, ridge, k)
             _solve(G, S, k, dim)
             for c in range(dim):
-                step = F(0.0)
+                step_q, step_r = F(0.0), F(0.0)
                 for a in range(k):
-                    step += S[a, c] * (products[i, a, k] + ridge * w[a, 0])
-                out[i, c] = copy[i] * origin[i, c] + own * (out[i, c] + share * (mean[c] - out[i, c] + step))
+                    step_q += S[a, c] * products[i, a, k]
+                    step_r += S[a, c] * (ridge * w[a, 0])
+                out[i, c] = copy[i] * origin[i, c] + own * (out[i, c] + share_step * step_q + share * (mean[c] - out[i, c] + step_r))
             if len(gram) > 0:
-                f = own * share / reach[i]
+                f = own * share_step / reach[i]
                 for c in range(dim):
                     for e in range(dim):
                         s = F(0.0)

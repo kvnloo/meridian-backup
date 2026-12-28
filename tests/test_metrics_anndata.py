@@ -318,6 +318,42 @@ def test_embed_anndata_real_and_ducktyped(tmp_path):
     ad_copy.write_h5ad(h5)
     reloaded = anndata.read_h5ad(h5)
     np.testing.assert_allclose(reloaded.obsm["X_meridian"], ad_copy.obsm["X_meridian"])
+    prov = reloaded.uns["meridian_provenance"]
+    assert prov["tool"] == "meridian" and len(prov["input_sha256"]) == 64 and prov["mode"] == "fit"
+
+    # Reactive Merkle upstream provenance chaining survives h5ad roundtrip
+    ad_up = anndata.AnnData(X=X)
+    ad_up.uns["upstream_provenance"] = {"tool": "ventris", "input_sha256": "a" * 64}
+    embed_anndata(ad_up, n_epochs=20, seed=42, device="cpu")
+    assert ad_up.uns["meridian_provenance"]["upstream"]["upstream_provenance"]["tool"] == "ventris"
+    h5_up = tmp_path / "test_up.h5ad"
+    ad_up.write_h5ad(h5_up)
+    re_up = anndata.read_h5ad(h5_up)
+    assert re_up.uns["meridian_provenance"]["upstream"]["upstream_provenance"]["tool"] == "ventris"
+
+    # Full-byte SHA-256 above 4 MiB, deterministic object arrays, and backed HDF5 dense + sparse CSR parity
+    from meridian.anndata import _input_sha256
+    X_big = np.random.default_rng(7).normal(size=(25000, 50)).astype(np.float32)  # 5.0 MiB > 4 MiB
+    h_big0 = _input_sha256(X_big)
+    X_big_mod = X_big.copy()
+    X_big_mod[100, 17] += 1.0
+    assert _input_sha256(X_big_mod) != h_big0
+    obj_a = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=object)
+    obj_b = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=object)
+    assert _input_sha256(obj_a) == _input_sha256(obj_b)
+    for tag, mat in (("dense", X.astype(np.float32)), ("csr", sparse.csr_matrix(X.astype(np.float32)))):
+        p_h5 = tmp_path / f"backed_{tag}.h5ad"
+        anndata.AnnData(X=mat).write_h5ad(p_h5)
+        h_mem = _input_sha256(mat)
+        ad_b1 = anndata.read_h5ad(p_h5, backed="r")
+        ad_b2 = anndata.read_h5ad(p_h5, backed="r")
+        try:
+            h_b1 = _input_sha256(ad_b1.X)
+            h_b2 = _input_sha256(ad_b2.X)
+            assert h_b1 == h_b2 == h_mem
+        finally:
+            ad_b1.file.close()
+            ad_b2.file.close()
 
     # 2. Precomputed Scanpy neighbors_key
     embed_anndata(ad, neighbors_key="neighbors", key_added="X_meridian_graph", n_epochs=50, seed=42, device="cpu")

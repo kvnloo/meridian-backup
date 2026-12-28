@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.27.1)
+# MERIDIAN (meridian-embed 0.28.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -7,6 +7,12 @@
 https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
+
+In **0.28.0**, stabilized CUDA meshes and single-batch OpenMP geodesic eigensolves speed H100 200k fits **1.39×** (**0.890 s**, -50.8 MiB RAM), C++20 `atlas_topk` and `place_landmarks` speed 220k 3-D CPU atlas projection **10.7×** (**7.27 s**), `GOMP_SPINCOUNT=0` fixes 3-D thread burn (9.19 → **3.18**), and `(1 + c d^2)^(-1/2)` fixes far-OOD folding (`#38`).
+
+![MERIDIAN 0.28.0 matched H100 GPU speedups, 10.7× faster 8-core 3-D CPU atlas projection, far-OOD extrapolation, and transform parity](docs/meridian-v028-runtime-ood.png)
+
+*Matched-hardware 0.27.1 vs. 0.28.0 wheels (zero PyTorch/NVRTC/cuBLAS): Panel A shows H100 50k–200k warm fits and geodesic cuts (-50.8 MiB RAM); Panel B shows 8-core 220k 3-D CPU atlas projection (10.7× faster, 344.2 → 228.5 s) and thread-burn fix (9.19 → 3.18); Panel C plots far-OOD rank order across all four backends (#38); Panel D shows 8-dataset transform parity and controls.*
 
 In **0.27.1**, out-of-distribution novelty and `in_dist_support` (`ood.py`, `_incremental.py`) become scale-invariant across heteroscedastic references and rare clusters (fixing [#37](https://github.com/openevidence/meridian/issues/37), lifting diffuse-vs-OOD AUROC 0.000 → **1.000** and 15σ OOD support 0.995 → **0.000** with zero new constants).
 
@@ -67,6 +73,30 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 ![MERIDIAN 0.18.0 full-row CUDA megascale comparison](docs/meridian-v018-real-maps.png)
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
+
+## What Changed in 0.28.0 (Multi-Scale GPU Speedups, 10.7× 3-D CPU Atlas Projection & Order-Preserving OOD — Issue #38)
+
+- **Faster multi-scale GPU fits (`_repulsion_cuda.py`, `_native/epochs.py`, `geodesic.py`):** Preserves the 14% two-grid box margin, moves `_Grid.refresh()` out of the CUDA-Graph key, isolates `combine()` coarse state, and uses single-batch OpenMP `det_eigvalsh_batch` in `geodesic.py` (H100 200k 1.232 → **0.890 s**, 100k **0.709 s**, 60k **0.593 s**, 50k **0.537 s**, -50.8 MiB RAM).
+- **10.7× faster 3-D CPU atlas projection & thread-burn fix (`_host/query.hpp`, `_atlas.py`, `ood.py`, `_host/__init__.py`):** Compiles tiled OpenMP C++20 `atlas_topk` and `place_landmarks` kernels (220k 3-D `project_atlas` 77.63 → **7.27 s**, total wall 344.2 → **228.5 s**) and defaults `GOMP_SPINCOUNT=0` before loading `_accelerator` (4k 3-D effective threads 9.19 → **3.18**, bit-exact SHA-256).
+- **Order-preserving far-OOD extrapolation (`#38`) & hardening (`_place.py`, `_apart.py`, `query.hpp`, `ood.py`, `anndata.py`):** Switches tangent scaling to `(1 + c d^2)^(-1/2)` with centered `scale_x / scale_q` Gram scaling on all four backends, adds non-tied MAD and `_safe_log_ratio` in OOD (null infs 30 → **0**), adds `query.hpp` bounds, and logs `adata.uns["meridian_provenance"]` (1.20 ms).
+
+| Matched-Hardware Benchmark (0.27.1 → 0.28.0) | Hardware | Baseline | **New Value** | Gain / Notes |
+|---|---|---|---|---|
+| **H100 200k × 50 Brain warm fit (geodesic)** | H100 GPU | 1.232 s (144.3 ms) | **0.890 s (84.4 ms)** | **1.39×** (-343 ms) |
+| **H100 100k × 50 Brain warm fit (geodesic)** | H100 GPU | 0.760 s (119.2 ms) | **0.709 s (76.8 ms)** | **1.07×** (-51 ms) |
+| **H100 60k × 50 KMNIST warm fit (geodesic)** | H100 GPU | 0.625 s (89.9 ms) | **0.593 s (53.1 ms)** | **1.05×** (-32 ms) |
+| **H100 50k × 50 Brain warm fit (geodesic)** | H100 GPU | 0.592 s (84.6 ms) | **0.537 s (45.9 ms)** | **1.10×** (-55 ms) |
+| **H100 suite Total memory (Host + VRAM)** | H100 GPU | 2390.4 MiB | **2339.6 MiB** | **-50.8 MiB** (1391 VRAM) |
+| **H100 250k × 50 Gaussian fit / transform** | H100 GPU | 1.140 s / 98.3 ms | **1.092 s / 112.0 ms** | **1.04×** fit, 0 dups |
+| **CPU8 220k × 50 Brain 3-D atlas / total** | 8-core CPU | 77.63 s / 344.2 s | **7.27 s / 228.5 s** | **10.7× / 1.51×** |
+| **CPU8 4k × 30 3-D eff threads / wall** | 8-core CPU | 9.19 / 10.63 s | **3.18 / 10.19 s** | **2.89×** fewer threads |
+| **CPU8 60k KMNIST 2-D / 3-D AB/BA wall** | 8-core CPU | 5.45 s / 33.46 s | **5.72 s / 34.43 s** | Bit-exact SHA-256 |
+| **Issue #38 Sp[10,80]: CUDA / Atlas CPU** | H100 / CPU | 0.245 / 0.589 | **0.987 / 0.996** | **+0.74 / +0.41** (5-seed) |
+| **Issue #38 Sp[10,80]: Compiled / Portable** | 8-core CPU | -0.112 / -0.130 | **0.882 / 0.902** | **+0.99 / +1.03** (5-seed) |
+| **Held-out 8-dataset transform R@15 / R@1** | 8-core CPU | 0.6104 / 0.3090 | **0.6105 / 0.3201** | **+0.0001 / +0.0111** |
+| **Extreme 1e35/1e-5 null infinities** | 8-core CPU | 30 | **0** | 0 non-finite; 10k SHA-256 1.20 ms |
+
+*Note: All rows compare installed 0.27.1 vs. 0.28.0 wheels on identical hardware (zero PyTorch; zero NVRTC/cuBLAS on GPU). Defaulting `GOMP_SPINCOUNT=0` trades +0.27 s (+4.9%) on 60k 2-D and +0.97 s (+2.9%) on 60k 3-D CPU (bit-exact SHA-256) to eliminate >8 thread oversubscription; five-class null controls pass with 0 false unrolls on CPU, L4, and H100.*
 
 ## What Changed in 0.27.1 (Scale-Invariant OOD Calibration — Issue #37)
 
@@ -275,13 +305,13 @@ All five null classes pass with **0 false unrolls**: depth nulls (0/4), row/colu
 
 ![MERIDIAN 0.17.0 streaming and composition-shift benchmark plate](docs/meridian-v017-streaming.png)
 
-### Independent Blind Held-Out Evaluation (0.24.0 Matched-Hardware Completed)
+### Independent Blind Held-Out Evaluation (0.27.0 Strictly Matched Hardware)
 
-An independent blind benchmark on 20 strictly unseen real cohorts evaluated **MERIDIAN 0.24.0** under strictly matched hardware (Track A: 8-core AMD EPYC CPU vs. CPU; Track B: NVIDIA H100 GPU vs. GPU counting Total = Host `VmHWM` + Peak GPU VRAM):
+An independent blind benchmark on 20 unseen real cohorts evaluated **MERIDIAN 0.27.0** under strictly matched hardware (8-core AMD EPYC CPU vs. CPU; NVIDIA H100 GPU vs. GPU counting Total = Host `VmHWM` + Peak NVML VRAM, zero PyTorch and zero Numba loaded):
 
-- **Blind accuracy (20 unseen cohorts):** Holds **5/9 strict 95% #1 of 8** (none below #2): Trust@15 (0.9598 vs. openTSNE 0.9565), Recall@15 (0.3642), Global Sp (0.8742), DEMaP (0.8246), Centroid Sp (0.8336); OOS `transform()` 0.3705 Recall@15 (0.0 drift); frozen `partial_fit()` 0.3040 Recall@15 (0.0 drift); 0/0 250k Gaussian dups and 0 false unrolls across all 5 null classes.
-- **Matched H100 GPU vs. GPU (Total = Host + Peak VRAM):** Strict **#1 of 6 GPU methods** on Total Memory (**1,620 MiB** = 569 Host + 1,051 VRAM, 4.35×–5.32× below cuML, AnchorMap GPU, and TorchDR), ties #1 on cold start (2.44 s), and sweeps #1 on 1.3M Brain (5.14 s, 4,129 MiB) and 1M Synth (4.20 s); warm small/mid mean wall (1.52 s) trails cuML UMAP (1.15 s) and AnchorMap GPU (1.43 s).
-- **Matched 8-core CPU vs. CPU (0.24.0 baseline before 0.25.0's C++20 CPU leap):** MERIDIAN 0.24.0 CPU ranked #2 of 8 non-PCA on warm speed (52.0 s mean, 1.31× faster than 8-thread UMAP 68.3 s) and #4 on RAM (1,187 MiB, trailing AnchorMap CPU 14.7 s / 977 MiB and PaCMAP 722 MiB because 0.24.0 imported PyTorch on CPU — directly eliminated in 0.25.0).
+- **Blind accuracy & controls (20 unseen cohorts):** Holds **5/9 strict 95% #1 of 8** (6/9 by mean, none below #2): Trust@15 (0.9609 CPU / 0.9598 GPU), Recall@15 (0.3646), Global Sp (0.8743), DEMaP (0.8243); 0.0 OOS drift, 12/12 exact 0.0 T = 1/4/8 CPU determinism, 0/0 250k Gaussian duplicates, and 0 false unrolls across all 5 null classes.
+- **Matched 8-core CPU vs. CPU:** Strict **#1 of 8 non-PCA methods on Host RAM** (**420.3 MiB** mean; 1.72× below PaCMAP 721.5 MiB, 2.31× below AnchorMap CPU 970.3 MiB) and **3.15× faster** same-VM (59.35 → **18.85 s**; beats 6/7 CPU incumbents 3.62×–7.72×, 1.31× behind AnchorMap 14.35 s); 3-D CPU cuts median RAM 46.8% and runs 2.32× faster by median.
+- **Matched H100 GPU vs. GPU (Total = Host + Peak VRAM):** Strict **#1 on Total Memory** (**1,499.6 MiB** = 449.3 + 1,050.3; 4.78× below cuML UMAP, 5.55× below AnchorMap GPU), **#1 cold** (**1.914 s**), and **#1 megascale** (1.3M Brain **4.46 s** / 4,019 MiB; 1M Synth **3.46 s**); warm mean (**1.556 s**) beats AnchorMap GPU (1.644 s) and trails cuML UMAP (1.181 s).
 
 ## 71-Dataset Benchmark — 0.21.0 vs. 0.22.0 (15 Methods, NVIDIA H100)
 
