@@ -169,6 +169,22 @@ class AtlasIndex:
                     group, inverse = xp.unique_consecutive(cells[part], return_inverse=True)
                     idx, norms = self._candidates(group, width)
                     idx, norms = idx[inverse], norms[inverse]
+                if not q.is_cuda and q.dtype == xp.float32 and self.x.dtype == xp.float32:
+                    from . import _host
+                    if _host.available():
+                        n_t = int(len(part))
+                        u_part = users[part].long().contiguous()
+                        out_id = xp.empty((n_t * block, k), dtype=xp.long)
+                        out_val = xp.empty((n_t * block, k), dtype=xp.float32)
+                        if _host.run(
+                            "atlas_topk",
+                            (self.x.contiguous(), q.contiguous(), u_part, idx.long().contiguous(),
+                             norms.float().contiguous(), out_id, out_val),
+                            (int(self.x.shape[0]), int(self.x.shape[1]), int(len(q)), n_t, int(block), int(width), int(k)),
+                        ):
+                            out.index_copy_(0, part, out_id.view(n_t, block, k))
+                            dist.index_copy_(0, part, out_val.view(n_t, block, k))
+                            continue
                 z = q[users[part]]
                 ref = self.x.index_select(0, idx.flatten()).view(len(idx), width, -1)
                 dots = xp.bmm(z, ref.transpose(1, 2))

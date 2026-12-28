@@ -31,12 +31,12 @@ extern "C" __global__ void row_distances(const float* __restrict__ x, const floa
 
 _PRODUCTS = r"""
 // One block of threads for every row. It reads WIDE features of the k rows at a time, relative to the row itself, and every thread sums some of the products.
-extern "C" __global__ void row_products(const float* __restrict__ x, const float* __restrict__ X, const long long* __restrict__ ids, const float* __restrict__ weight, const float* __restrict__ reach, float* __restrict__ out,
+extern "C" __global__ void row_products(const float* __restrict__ x, const float* __restrict__ X, const long long* __restrict__ ids, const float* __restrict__ weight, const float* __restrict__ reach, const float* __restrict__ scale_x, float* __restrict__ out,
     const int M, const int N, const int k, const int first, const int D, const int at, const int to, const long long down, const long long across) {
     __shared__ float u[K + 1][WIDE], h[K];
     const int i = blockIdx.x, me = threadIdx.x, all = blockDim.x;
     const long long* id = ids + (long long)i * k;
-    const float *q = x + (long long)(first + i) * D, *w = weight + (long long)i * k, twice = 2.f / reach[i];
+    const float *q = x + (long long)(first + i) * D, *w = weight + (long long)i * k, twice_q = 2.f / reach[i], twice_x = 2.f / scale_x[i];
     float *S = out + (long long)i * k * (k + 1), sum[MINE];
     int left[MINE], right[MINE], mine = 0;
     for (int a = 0, p = 0; a < k; ++a) for (int e = 0; e <= a + 1; ++e, ++p) if (p % all == me) { left[mine] = a; right[mine] = e > a ? k : e; sum[mine] = at ? S[a * (k + 1) + right[mine]] : 0.f; ++mine; }
@@ -46,12 +46,14 @@ extern "C" __global__ void row_products(const float* __restrict__ x, const float
         for (int t = me; t < k * n; t += all) {
             const int a = t / n, c = t % n;
             const long long j = id[a];
-            u[a][c] = (0.5f * (j < N ? X[j * down + (b - at + c) * across] : x[(j - N) * D + b + c]) - 0.5f * q[b + c]) * twice;
+            u[a][c] = 0.5f * (j < N ? X[j * down + (b - at + c) * across] : x[(j - N) * D + b + c]);
         }
         __syncthreads();
-        for (int c = me; c < n; c += all) { float mean = 0.f; for (int a = 0; a < k; ++a) mean += w[a] * u[a][c]; u[k][c] = -mean; }
+        for (int c = me; c < n; c += all) { float half_mean = 0.f; for (int a = 0; a < k; ++a) half_mean += w[a] * u[a][c]; u[k][c] = half_mean; }
         __syncthreads();
-        for (int t = me; t < k * n; t += all) { const int a = t / n, c = t % n; u[a][c] = h[a] * (u[a][c] + u[k][c]); }
+        for (int t = me; t < k * n; t += all) { const int a = t / n, c = t % n; u[a][c] = h[a] * ((u[a][c] - u[k][c]) * twice_x); }
+        __syncthreads();
+        for (int c = me; c < n; c += all) { u[k][c] = (0.5f * q[b + c] - u[k][c]) * twice_q; }
         __syncthreads();
         for (int p = 0; p < mine; ++p) { const float *A = u[left[p]], *B = u[right[p]]; float s = 0.f; for (int c = 0; c < n; ++c) s += A[c] * B[c]; sum[p] += s; }
         __syncthreads();
@@ -104,9 +106,10 @@ def nearest_first(x: xp.Tensor, X: xp.Tensor, ids: xp.Tensor, k: int) -> tuple[x
     return ids.gather(1, at[:, :k]), d[:, :k].contiguous()
 
 
-def products(x: xp.Tensor, X: xp.Tensor, ids: xp.Tensor, weight: xp.Tensor, reach: xp.Tensor, first: int = 0) -> xp.Tensor:
-    """For the queries from `first` on: the features of the k rows ids, less their weighted mean and times the root of their weight, multiplied with each other and, last,
-    with those of the query less the mean; in units of reach. (rows, k, k + 1)."""
+def products(x: xp.Tensor, X: xp.Tensor, ids: xp.Tensor, weight: xp.Tensor, reach: xp.Tensor, first: int = 0, scale_x: xp.Tensor | None = None) -> xp.Tensor:
+    """For the queries from `first` on: the features of the k rows ids, less their weighted mean and times the root of their weight (in units of scale_x),
+    multiplied with each other and, last, with those of the query less the mean (in units of reach). (rows, k, k + 1)."""
     M, k = ids.shape
     out = x.new_empty((M, k, k + 1))
-    return _run(products_source(k), b"row_products", x, X, ids, (weight.contiguous(), reach.contiguous()), out, (M, len(X), k, first), M) if M else out
+    sx = reach if scale_x is None else scale_x
+    return _run(products_source(k), b"row_products", x, X, ids, (weight.contiguous(), reach.contiguous(), sx.contiguous()), out, (M, len(X), k, first), M) if M else out

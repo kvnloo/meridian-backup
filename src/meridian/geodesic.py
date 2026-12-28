@@ -148,20 +148,42 @@ def _mutual_edges(nb: xp.Tensor) -> tuple[np.ndarray, np.ndarray]:
     return lo[idx].cpu().numpy(), hi[idx].cpu().numpy()
 
 
+def _host_eigvalsh_top2(A_cpu: xp.Tensor) -> np.ndarray:
+    """Fast, thread-count-independent top-2 eigenvalues on CPU via compiled OpenMP _host when available."""
+    from . import _host
+    if _host.available():
+        from ._host.ops import det_eigvalsh_batch
+        return np.maximum(det_eigvalsh_batch(A_cpu).numpy()[:, -2:], 0.0)
+    return np.maximum(np.linalg.eigvalsh(A_cpu.double().numpy())[:, -2:], 0.0)
+
+
+def _two_largest_np(A: xp.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    """Return (top2_shares_np, trace_np) on host without bouncing results back to GPU."""
+    B, n, _ = A.shape
+    trace_t = A.diagonal(dim1=1, dim2=2).sum(1)
+    A = A / trace_t.clamp_min(1e-300)[:, None, None]
+    from . import _host
+    # Compiled 8-thread C++20 _host eigvalsh handles up to 2e8 flops in ~4 ms with a single D2H transfer.
+    host_cap = 2e8 if _host.available() else 3e7
+    if B * n**3 < host_cap:
+        top_np = _host_eigvalsh_top2(A.cpu())
+        return top_np, trace_t.cpu().numpy()
+    top_t, tr_t = _two_largest_krylov(A, trace_t)
+    return top_t.cpu().numpy(), tr_t.cpu().numpy()
+
+
 def _two_largest(A: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor]:
     """The two largest eigenvalues of every positive semidefinite matrix of a batch, ascending, as shares of its trace, and the traces.
 
     Large ones by Rayleigh-Ritz on a block Krylov space, which is doubled until they no longer change. It starts from two random
     vectors, so that two equal eigenvalues are both found.
     """
+    top_np, trace_np = _two_largest_np(A)
+    return xp.as_tensor(top_np, device=A.device, dtype=A.dtype), xp.as_tensor(trace_np, device=A.device, dtype=A.dtype)
+
+
+def _two_largest_krylov(A: xp.Tensor, trace: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor]:
     B, n, _ = A.shape
-    trace = A.diagonal(dim1=1, dim2=2).sum(1)
-    A = A / trace.clamp_min(1e-300)[:, None, None]
-    if B * n**3 < 3e7:                                                                   # then all eigenvalues take less time, on the host
-        if A.device.type == "cpu" and not xp.native():
-            from ._host.ops import det_eigvalsh_batch
-            return det_eigvalsh_batch(A)[:, -2:].clamp_min(0.0), trace
-        return xp.linalg.eigvalsh(A.cpu())[:, -2:].clamp_min(0.0).to(A.device), trace
 
     tolerance = 1e-12
 
@@ -199,13 +221,8 @@ def _two_largest(A: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor]:
         step = end
         last, check = top, 2 * check
         H = (V.transpose(1, 2) @ AV).cpu()
-        if A.device.type == "cpu" and not xp.native():
-            from ._host.ops import det_eigvalsh_batch
-            # Both host eigenvalue kernels symmetrize directly into their
-            # per-worker workspaces; a second batch-sized copy is redundant.
-            top = det_eigvalsh_batch(H)[:, -2:].clamp_min(0.0)
-        else:
-            top = xp.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+        top_np = _host_eigvalsh_top2(0.5 * (H + H.transpose(1, 2)))
+        top = xp.from_numpy(top_np).to(A.dtype)
         del H
         if last is not None and float((top - last).abs().max()) < tolerance:
             break
@@ -216,8 +233,9 @@ def _outside_plane(A: xp.Tensor) -> np.ndarray:
     """For a batch of scatter matrices, the root of the share of the trace that the two largest eigenvalues leave over."""
     if A.shape[1] <= 2:
         return np.zeros(len(A))
-    top, trace = _two_largest(A)
-    return xp.where(trace > 1e-12, (1.0 - top.sum(1)).clamp_min(0.0).sqrt(), 0.0).cpu().numpy()
+    top_np, trace_np = _two_largest_np(A)
+    rem = np.maximum(1.0 - top_np.sum(axis=1), 0.0)
+    return np.where(trace_np > 1e-12, np.sqrt(rem), 0.0)
 
 
 def _batched_patch_thickness(
@@ -277,16 +295,24 @@ def _batched_patch_thickness(
             idx_s = idx_s[so]
             off_c = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(cc)])
             nc = len(p_cov_s)
+            tot_c = int(off_c[-1])
+            # Precompute global patch index & within-patch slot ONCE on host (zero per-bucket H2D/repeat_interleave syncs!)
+            all_b_c = np.repeat(np.arange(nc, dtype=np.int64), cc)
+            all_r_c = np.arange(tot_c, dtype=np.int64) - np.repeat(off_c[:-1], cc)
+            all_p_c = p_cov_s[all_b_c]
+            meta_c = xp.as_tensor(np.stack([all_b_c, all_r_c, all_p_c]), device=dev, dtype=xp.long)
+            batch_all_cov = nc * mat_cov_bytes * 2 <= budget_bytes
+            all_cov = xp.empty((nc, D_x, D_x), device=dev, dtype=xp.float64) if batch_all_cov else None
+            cov_room = budget_bytes - (nc * mat_cov_bytes if batch_all_cov else 0)
             i = 0
             while i < nc:
                 ni = int(cc[i])
-                if ni * D_x * 8 + mat_cov_bytes > budget_bytes:
-                    # Single patch exceeding bmm buffer: honor strict _cov_chunk_rows budget via streaming 3D index_add_
+                if ni * D_x * 8 + mat_cov_bytes > cov_room:
                     pu_i = int(p_cov_s[i])
                     p0, p1 = int(off_c[i]), int(off_c[i + 1])
                     cov_1 = xp.zeros((1, D_x, D_x), device=dev, dtype=xp.float64)
                     mu_i = mu_unw[pu_i].unsqueeze(0)
-                    room = budget_bytes - mat_cov_bytes
+                    room = max(cov_room - mat_cov_bytes, 1)
                     slots = max(1, room // (2 * mat_cov_bytes))
                     chunk = max(1, (room - slots * mat_cov_bytes) // (slots * D_x * 8))
                     tag = xp.zeros(slots, device=dev, dtype=xp.long)
@@ -300,31 +326,39 @@ def _batched_patch_thickness(
                         if whole * chunk < s1 - s0:
                             tail = xc[whole * chunk:]
                             cov_1[0].addmm_(tail.T, tail)
-                    local_thick[pu_i] = _outside_plane(cov_1)[0]
+                    if batch_all_cov:
+                        all_cov[i] = cov_1[0]
+                    else:
+                        local_thick[pu_i] = _outside_plane(cov_1)[0]
                     i += 1
                     continue
                 j = i + 1
                 while j < nc and int(cc[j]) <= 2 * ni:
                     nj = int(cc[j])
                     B_try = j - i + 1
-                    if B_try * (nj * D_x * 8 + mat_cov_bytes) > budget_bytes:
+                    if B_try * (nj * D_x * 8 + mat_cov_bytes) > cov_room:
                         break
                     j += 1
                 B = j - i
                 max_n = int(cc[j - 1])
                 p0, p1 = int(off_c[i]), int(off_c[j])
                 sub_p = p_cov_s[i:j]
-                sub_c = cc[i:j]
-                sub_c_t = xp.as_tensor(sub_c, device=dev, dtype=xp.long)
-                b_t = xp.repeat_interleave(xp.arange(B, device=dev, dtype=xp.long), sub_c_t)
-                r_t = xp.arange(p1 - p0, device=dev, dtype=xp.long) - xp.repeat_interleave(
-                    xp.as_tensor(off_c[i:j] - p0, device=dev, dtype=xp.long), sub_c_t
-                )
-                sub_p_t = xp.as_tensor(sub_p, device=dev, dtype=xp.long)
+                b_t = meta_c[0, p0:p1] - i
+                r_t = meta_c[1, p0:p1]
+                pr_t = meta_c[2, p0:p1]
                 P = xp.zeros((B, max_n, D_x), device=dev, dtype=xp.float64)
-                P[b_t, r_t] = X.index_select(0, idx_s[p0:p1]).to(xp.float64) - mu_unw.index_select(0, sub_p_t).index_select(0, b_t)
-                local_thick[sub_p] = _outside_plane(xp.bmm(P.transpose(1, 2), P))
+                P[b_t, r_t] = X.index_select(0, idx_s[p0:p1]).to(xp.float64) - mu_unw.index_select(0, pr_t)
+                cov_b = xp.bmm(P.transpose(1, 2), P)
+                del P
+                if batch_all_cov:
+                    all_cov[i:j] = cov_b
+                else:
+                    local_thick[sub_p] = _outside_plane(cov_b)
                 i = j
+            del meta_c
+            if batch_all_cov:
+                local_thick[p_cov_s] = _outside_plane(all_cov)
+                del all_cov
 
     # 2. Gram side (n_p < D_x): sort by ascending n_p, zero-pad within size buckets (zero rows preserve non-zero spectrum)
     if len(p_gram) > 0:
@@ -344,18 +378,28 @@ def _batched_patch_thickness(
             sort_o = xp.argsort(gid_g, stable=True)
             idx_g = idx_g[sort_o]
             off_g = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(cg)])
-            i = 0
             ng = len(p_gram)
+            max_g = int(cg[-1])
+            tot_g = int(off_g[-1])
+            all_b_g = np.repeat(np.arange(ng, dtype=np.int64), cg)
+            all_r_g = np.arange(tot_g, dtype=np.int64) - np.repeat(off_g[:-1], cg)
+            all_p_g = p_gram[all_b_g]
+            meta_g = xp.as_tensor(np.stack([all_b_g, all_r_g, all_p_g]), device=dev, dtype=xp.long)
+            batch_all_gram = ng * max_g * max_g * 16 <= budget_bytes
+            all_gram = xp.zeros((ng, max_g, max_g), device=dev, dtype=xp.float64) if batch_all_gram else None
+            filled_gram = np.zeros(ng, dtype=bool) if batch_all_gram else None
+            gram_room = budget_bytes - (ng * max_g * max_g * 8 if batch_all_gram else 0)
+            i = 0
             while i < ng:
                 ni = int(cg[i])
                 single_b = ni * (D_x + ni) * 16
-                if single_b > budget_bytes:
+                if single_b > gram_room:
                     i += 1
                     continue
                 j = i + 1
-                while j < ng and int(cg[j]) <= 2 * ni and (j - i + 1) < 128:
+                while j < ng and int(cg[j]) <= 2 * ni:
                     nj = int(cg[j])
-                    if (j - i + 1) * nj * (D_x + nj) * 16 > budget_bytes:
+                    if (j - i + 1) * nj * (D_x + nj) * 16 > gram_room:
                         break
                     j += 1
                 B = j - i
@@ -363,22 +407,32 @@ def _batched_patch_thickness(
                 p0, p1 = int(off_g[i]), int(off_g[j])
                 pt_idx = idx_g[p0:p1]
                 sub_p = p_gram[i:j]
-                sub_c = cg[i:j]
-                b_ids = np.repeat(np.arange(B, dtype=np.int64), sub_c)
-                r_ids = np.arange(p1 - p0, dtype=np.int64) - np.repeat(off_g[i:j] - p0, sub_c)
-                p_rep = np.repeat(sub_p, sub_c)
-                b_t = xp.as_tensor(b_ids, device=dev, dtype=xp.long)
-                r_t = xp.as_tensor(r_ids, device=dev, dtype=xp.long)
-                pr_t = xp.as_tensor(p_rep, device=dev, dtype=xp.long)
+                b_t = meta_g[0, p0:p1] - i
+                r_t = meta_g[1, p0:p1]
+                pr_t = meta_g[2, p0:p1]
                 P = xp.zeros((B, max_n, D_x), device=dev, dtype=xp.float64)
                 P[b_t, r_t] = X.index_select(0, pt_idx).to(xp.float64) - mu_unw.index_select(0, pr_t)
-                local_thick[sub_p] = _outside_plane(xp.bmm(P, P.transpose(1, 2)))
+                G_b = xp.bmm(P, P.transpose(1, 2))
+                del P
+                if batch_all_gram:
+                    all_gram[i:j, :max_n, :max_n] = G_b
+                    filled_gram[i:j] = True
+                else:
+                    local_thick[sub_p] = _outside_plane(G_b)
                 i = j
+            del meta_g
+            if batch_all_gram:
+                if filled_gram.all():
+                    local_thick[p_gram] = _outside_plane(all_gram)
+                elif filled_gram.any():
+                    sel = xp.as_tensor(np.flatnonzero(filled_gram), device=dev, dtype=xp.long)
+                    local_thick[p_gram[filled_gram]] = _outside_plane(all_gram.index_select(0, sel))
+                del all_gram
 
     return local_thick
 
 
-def _batched_centroid_thickness(C_t: xp.Tensor, ii: np.ndarray, sub: csr_matrix, budget_bytes: int) -> float:
+def _batched_centroid_thickness(C_t: xp.Tensor, ii: np.ndarray, sub: csr_matrix, budget_bytes: int, C_np_cached: np.ndarray | None = None) -> float:
     """Compute median centroid-neighborhood thickness e_thick_c via smaller-side Gram/cov."""
     indptr = sub.indptr
     indices = sub.indices
@@ -403,18 +457,25 @@ def _batched_centroid_thickness(C_t: xp.Tensor, ii: np.ndarray, sub: csr_matrix,
             tc.append(math.sqrt(rest / max(tot, 1e-12)))
         return float(np.median(tc))
     B = len(ok_u)
-    b_list, r_list, nb_list, ctr_list = [], [], [], []
-    for bi, u in enumerate(ok_u):
-        s0, s1 = int(indptr[u]), int(indptr[u + 1])
-        d_u = s1 - s0
-        b_list.append(np.full(d_u, bi, dtype=np.int64))
-        r_list.append(np.arange(d_u, dtype=np.int64))
-        nb_list.append(ii[indices[s0:s1]])
-        ctr_list.append(np.full(d_u, int(ii[u]), dtype=np.int64))
-    b_t = xp.as_tensor(np.concatenate(b_list), device=dev, dtype=xp.long)
-    r_t = xp.as_tensor(np.concatenate(r_list), device=dev, dtype=xp.long)
-    nb_t = xp.as_tensor(np.concatenate(nb_list), device=dev, dtype=xp.long)
-    ctr_t = xp.as_tensor(np.concatenate(ctr_list), device=dev, dtype=xp.long)
+    degs_ok = degs[ok_u]
+    total_e = int(degs_ok.sum())
+    b_idx = np.repeat(np.arange(B, dtype=np.int64), degs_ok)
+    starts = np.repeat(np.cumsum(np.r_[0, degs_ok[:-1]]), degs_ok)
+    r_idx = np.arange(total_e, dtype=np.int64) - starts
+    nb_idx = np.concatenate([ii[indices[int(indptr[u]):int(indptr[u + 1])]] for u in ok_u])
+    ctr_idx = np.repeat(ii[ok_u], degs_ok)
+    if dev.type != "cuda" and C_np_cached is not None and B * (max_d * D_x + min(max_d, D_x) ** 2) * 8 <= min(budget_bytes, 32 * 1024 * 1024):
+        P = np.zeros((B, max_d, D_x), dtype=np.float64)
+        P[b_idx, r_idx] = C_np_cached[nb_idx] - C_np_cached[ctr_idx]
+        M_sym = np.matmul(P, np.swapaxes(P, 1, 2)) if max_d <= D_x else np.matmul(np.swapaxes(P, 1, 2), P)
+        tr = np.einsum("bii->b", M_sym)
+        M_norm = M_sym / np.maximum(tr, 1e-300)[:, None, None]
+        top_np = _host_eigvalsh_top2(xp.from_numpy(M_norm))
+        rem = np.maximum(1.0 - top_np.sum(axis=1), 0.0)
+        return float(np.median(np.where(tr > 1e-12, np.sqrt(rem), 0.0)))
+    # Single packed H2D upload for all 4 index arrays -> GPU bmm -> single C++20 OpenMP det_eigvalsh_batch
+    meta = xp.as_tensor(np.stack([b_idx, r_idx, nb_idx, ctr_idx]), device=dev, dtype=xp.long)
+    b_t, r_t, nb_t, ctr_t = meta[0], meta[1], meta[2], meta[3]
     step_b = max(1, budget_bytes // max(per_item_bytes, 1))
     vals = np.empty(B, dtype=np.float64)
     for b0 in range(0, B, step_b):
@@ -510,7 +571,7 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: xp.Tensor
         mask_t = (xp.arange(max_d, device=dev).unsqueeze(0) < xp.as_tensor(deg2[ok_u], device=dev).unsqueeze(1)).unsqueeze(2)
         P = xp.where(mask_t, P - mean_t, xp.zeros_like(P))
         M_sym = xp.bmm(P, P.transpose(1, 2)) if max_d <= D_x else xp.bmm(P.transpose(1, 2), P)
-        top, trace = (t.cpu().numpy() for t in _two_largest(M_sym))
+        top, trace = _two_largest_np(M_sym)
         valid = top[:, 1] * trace > 1e-12
         if not valid.any():
             return 1.0
@@ -793,17 +854,22 @@ def compute_developable_macro_metric(
             D_out = D_amb_np.copy()
             anchor = C_np.copy()
 
+    mu_np_once = mu_t.cpu().numpy() if (M * int(mu_t.shape[1]) * 8 <= 64 * 1024 * 1024) else None
     for ii, sub in partition(M, labels, u_e, v_e, w_e, cand_comps):
         degs_c = np.diff(sub.indptr)
-        if dev.type == "cuda" and len(ii) <= _PATH_ROWS:
+        if dev.type == "cuda" and 128 < len(ii) <= _PATH_ROWS:
             G_geo = _apsp_gpu(sub, dev)
         else:
             from scipy.sparse.csgraph import shortest_path
             G_geo = shortest_path(sub.csr(), directed=False)
         if not np.isfinite(G_geo).all():
             continue
-        ii_t = xp.as_tensor(ii, device=dev, dtype=xp.long)
-        D_sub = _pairdist_t(mu_t.index_select(0, ii_t)).cpu().numpy() if dev.type == "cuda" else _pairdist(mu_t.index_select(0, ii_t).numpy())
+        ii_t = None
+        if mu_np_once is not None:
+            D_sub = _pairdist(mu_np_once[ii])
+        else:
+            ii_t = xp.as_tensor(ii, device=dev, dtype=xp.long)
+            D_sub = _pairdist_t(mu_t.index_select(0, ii_t)).cpu().numpy() if dev.type == "cuda" else _pairdist(mu_t.index_select(0, ii_t).numpy())
         m_sub = m[ii]
         W_sub = m_sub[:, None] * m_sub[None, :]
         np.fill_diagonal(W_sub, 0.0)
@@ -825,7 +891,7 @@ def compute_developable_macro_metric(
         # Exact algebraic short-circuit: e_thick >= 0, so e_topo >= e_bend guarantees alpha = 0 without patch SVD
         e_1d = e_topo
         if e_topo >= e_bend or e_bend <= 1e-12:
-            e_thick = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget))
+            e_thick = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget), C_np_cached=mu_np_once)
             comp_diags.append({
                 "n": len(ii), "mass": round(float(m_sub.sum() / m.sum()), 4),
                 "e_chart": 0.0, "e_edge": 0.0, "e_thick": round(e_thick, 4),
@@ -876,17 +942,25 @@ def compute_developable_macro_metric(
                         local_thick[pu] = 1.0
                 thick.append(local_thick[pu])
             e_thick_x = float(np.median(thick)) if thick else 1.0
-            e_thick_c = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget))
+            e_thick_c = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget), C_np_cached=mu_np_once)
             e_thick = math.sqrt(e_thick_x * e_thick_c)
         else:
-            e_thick = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget))
+            e_thick = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget), C_np_cached=mu_np_once)
 
         if (e_thick + e_topo) >= e_bend or e_bend <= 1e-12:
             e_chart = 0.0
             e_edge = 0.0
             a = 0.0
         else:
-            e_spec = _centroid_1d_deficit(mu_t.index_select(0, ii_t).cpu().numpy(), sub, mu_c_t=mu_t.index_select(0, ii_t)) if has_X else 0.0
+            if has_X:
+                if mu_np_once is not None:
+                    e_spec = _centroid_1d_deficit(mu_np_once[ii], sub, mu_c_t=None)
+                else:
+                    if ii_t is None: ii_t = xp.as_tensor(ii, device=dev, dtype=xp.long)
+                    mu_sub_t = mu_t.index_select(0, ii_t)
+                    e_spec = _centroid_1d_deficit(mu_sub_t.cpu().numpy(), sub, mu_c_t=mu_sub_t)
+            else:
+                e_spec = 0.0
             e_1d = max(e_topo, e_spec)
             if (e_thick + e_1d) >= e_bend:
                 e_chart = 0.0

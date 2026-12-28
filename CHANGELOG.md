@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.28.0 — 2026-12-28
+
+### Added & Changed
+- **Faster Multi-Scale GPU Fits (`1.05×–1.39×` on H100, `-50.8 MiB` Total Memory):** Preserved full 14% box margin in two-grid CUDA mesh sizing, ran `_Grid.refresh()` eagerly on-stream outside the CUDA-Graph key, isolated `combine()`'s coarse mesh, activated compiled OpenMP `det_eigvalsh_batch` in `geodesic.py`, and collapsed per-bucket GPU/CPU `eigvalsh` transfers into single-batch downloads (H100 `200k` Brain 1.232 → **0.890 s**, `100k` 0.760 → **0.709 s**, `60k` KMNIST 0.625 → **0.593 s**, `50k` Brain 0.592 → **0.537 s**).
+- **10.7× Faster 3-D Megascale Atlas Projection on CPU (`project_atlas` 77.63 → 7.27 s):** Compiled tiled OpenMP C++20 `atlas_topk` and `place_landmarks` kernels into `_host/query.hpp`, dropping 8-core `220k × 50` Mouse Brain 3-D total wall time from 344.2 → **228.5 s** (31.9 s faster than PyTorch `0.24.0` at 513 MiB less RAM) with exact `0.0` `T = 1/4/8` bit-identity.
+- **3-D CPU Thread-Burn Fix:** Defaulted `GOMP_SPINCOUNT=0` before loading `_accelerator` (when user env is unset), eliminating concurrent `libgomp` busy-spin alongside `scipy.fft` workers (`4k × 30` 3-D effective threads 9.19 → **3.18**, wall 10.63 → **10.19 s**, bit-exact SHA-256).
+- **Order-Preserving Far-OOD Extrapolation (`#38`):** Replaced decaying Gaussian tangent damping with overflow/underflow-safe `(1 + c d^2)^(-1/2)` (`hypot`) and neighbor-centered `scale_x / scale_q` Gram scaling across CUDA, C++20 CPU, portable Numba CPU, and `ood.place_among_landmarks` (5-seed far-OOD Spearman `[10, 80]` rises `-0.112 → 0.882` compiled CPU, `-0.130 → 0.902` portable CPU, `0.589 → 0.996` atlas CPU, `0.245 → 0.987` CUDA; held-out 8-dataset `R@15` drops at most `0.0005` (`0.6104 → 0.6105` mean) while mean `R@1` rises `0.3090 → 0.3201`, and far-OOD rank order `> 0.9` holds in 17 of 20 runs vs 3 of 20).
+- **OOD Hardening & Reactive AnnData Provenance:** Added non-tied MAD fallback in `ood._robust_scale` for duplicate-majority precomputed graphs, shared `_safe_log_ratio` across `fit_ood_state` / `score_ood` / `_merge_ood_state_append` (`1e35 / 1e-5` null infinities 30 → **0**), added pre-loop index bounds `require()` in `_host/query.hpp` `row_products`/`row_distances`, and recorded `< 5 ms` `adata.uns["meridian_provenance"]` (`1.20 ms` on `10k × 50`) in `embed_anndata()`.
+- **Documentation Refresh:** Updated `docs/design-constants.md` for the PyTorch-free native runtime (`9` open non-derived constants unchanged) and updated `README.md` with matched-hardware blind evaluation standings.
+- **Verification:** Clean-venv `sdist[dev]` zero-`torch` `pytest -q tests` (`93 passed, 160 skipped, 0 failed`), compiled `cp311-abi3[dev]` zero-`torch` (`147 passed, 106 skipped, 0 failed`), `with-torch` CPU (`103 passed, 21 skipped, 0 failed`, including `22/22` in `test_v0190_new_rows.py`), L4 zero-`torch` (`88 passed, 8 skipped, 0 failed`, including executed `test_issue38_cuda_monotone_ood_ray`), `twine check --strict`, `abi3audit --strict`, `objdump` `0` unguarded SIMD, `-Wall -Wextra -Werror` ASan+UBSan `0` warnings (`95 passed, 3 skipped, 0 failed`), exact `0.0` `T = 1/4/8` CPU determinism, and five-class null suite PASS on CPU, L4, and H100.
+
 ## 0.27.1 — 2026-12-27
 
 ### Fixed

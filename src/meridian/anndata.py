@@ -1,10 +1,87 @@
 """Drop-in AnnData / Scanpy helper with zero hard anndata or scanpy dependency."""
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 import numpy as np
+from scipy import sparse
 
 from .meridian import MERIDIAN
+
+
+def _update_bytes(h: "hashlib._Hash", buf: Any, *, dtype: Any = None) -> None:
+    arr = np.asarray(buf) if dtype is None else np.asarray(buf, dtype=dtype)
+    if arr.dtype == object:
+        arr = np.asarray(arr, dtype=np.float64)
+    if arr.size == 0:
+        return
+    h.update(memoryview(np.ascontiguousarray(arr)).cast("B"))
+
+
+def _hash_csr_chunk(h: "hashlib._Hash", chunk: Any) -> None:
+    csr = chunk if sparse.isspmatrix_csr(chunk) else chunk.tocsr()
+    _update_bytes(h, csr.data)
+    _update_bytes(h, csr.indices, dtype=np.int64)
+    _update_bytes(h, np.diff(csr.indptr), dtype=np.int64)
+
+
+def _input_sha256(X: Any) -> str:
+    """Deterministic, full-byte, value-based streaming SHA-256 for dense, sparse, or backed matrices."""
+    from ._metrics import _is_backed_dataset, _read_backed_rows
+
+    h = hashlib.sha256()
+    if _is_backed_dataset(X):
+        shape = tuple(int(s) for s in X.shape)
+        dt = np.dtype(getattr(X, "dtype", np.float64))
+        dt_str = "float64" if dt == object else str(dt)
+        if 0 in shape:
+            h.update(f"empty:{shape}:{dt_str}:".encode())
+            return h.hexdigest()
+        n = shape[0] if shape else 0
+        d = shape[1] if len(shape) > 1 else 1
+        chunk_rows = max(1, min(max(n, 1), (4 << 20) // max(d * max(dt.itemsize, 8), 8)))
+        first = _read_backed_rows(X, 0, min(n, chunk_rows))
+        if sparse.issparse(first):
+            h.update(f"sparse:{shape}:{dt_str}:".encode())
+            _hash_csr_chunk(h, first)
+            for a in range(min(n, chunk_rows), n, chunk_rows):
+                _hash_csr_chunk(h, _read_backed_rows(X, a, min(n, a + chunk_rows)))
+        else:
+            h.update(f"dense:{shape}:{dt_str}:".encode())
+            _update_bytes(h, first)
+            for a in range(min(n, chunk_rows), n, chunk_rows):
+                _update_bytes(h, _read_backed_rows(X, a, min(n, a + chunk_rows)))
+        return h.hexdigest()
+    if sparse.issparse(X):
+        csr = X if sparse.isspmatrix_csr(X) else X.tocsr()
+        shape = tuple(int(s) for s in csr.shape)
+        dt_str = "float64" if csr.dtype == object else str(csr.dtype)
+        if 0 in shape:
+            h.update(f"empty:{shape}:{dt_str}:".encode())
+            return h.hexdigest()
+        n, d = shape[0], shape[1] if len(shape) > 1 else 1
+        chunk_rows = max(1, min(n, (4 << 20) // max(d * max(csr.dtype.itemsize, 8), 8)))
+        h.update(f"sparse:{shape}:{dt_str}:".encode())
+        for a in range(0, n, chunk_rows):
+            _hash_csr_chunk(h, csr[a:min(n, a + chunk_rows)])
+        return h.hexdigest()
+    arr = np.asarray(X)
+    if arr.dtype == object:
+        arr = np.asarray(arr, dtype=np.float64)
+    shape = tuple(int(s) for s in arr.shape)
+    if 0 in shape or arr.size == 0:
+        h.update(f"empty:{shape}:{arr.dtype}:".encode())
+        return h.hexdigest()
+    h.update(f"dense:{shape}:{arr.dtype}:".encode())
+    if arr.ndim == 0 or arr.nbytes <= (4 << 20):
+        _update_bytes(h, arr)
+    else:
+        n = shape[0]
+        row_b = max(1, arr.nbytes // n)
+        chunk_rows = max(1, (4 << 20) // row_b)
+        for a in range(0, n, chunk_rows):
+            _update_bytes(h, arr[a:min(n, a + chunk_rows)])
+    return h.hexdigest()
 
 
 def _resolve_input(adata: Any, use_rep: str | None, neighbors_key: str | None, metric: str | None):
@@ -116,18 +193,35 @@ def embed_anndata(
     target.obsm[key_added] = np.asarray(coords, dtype=np.float32)
 
     if hasattr(target, "uns"):
+        from . import __version__ as _meridian_version
+
         uns_key = "meridian" if key_added == "X_meridian" else f"{key_added}_params"
+        mode_str = "transform" if model is not None else "fit"
         target.uns[uns_key] = {
             "params": {
                 "metric": str(getattr(fitted, "metric", "euclidean")),
                 "n_neighbors": int(fitted.n_neighbors),
                 "seed": int(fitted.seed),
                 "source": source_label,
-                "mode": "transform" if model is not None else "fit",
+                "mode": mode_str,
             },
             "intrinsic_dim": float(getattr(fitted, "intrinsic_dim_", float("nan"))),
             "alpha_geo": float(getattr(fitted, "alpha_geo_", 0.0)),
             "has_latent_structure": bool(getattr(fitted, "has_latent_structure_", True)),
+        }
+        upstream = {
+            str(k): v
+            for k, v in target.uns.items()
+            if isinstance(k, str) and k.endswith("_provenance") and k != "meridian_provenance" and isinstance(v, dict)
+        }
+        target.uns["meridian_provenance"] = {
+            "tool": "meridian",
+            "version": str(_meridian_version),
+            "mode": mode_str,
+            "source": source_label,
+            "key_added": str(key_added),
+            "input_sha256": _input_sha256(X_in),
+            "upstream": upstream,
         }
 
     if return_model:

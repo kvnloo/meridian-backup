@@ -92,3 +92,40 @@ def test_valid_bool_integer_and_object_numeric_inputs_remain_accepted():
     for arr in (X > 0, sparse.csr_matrix(X > 0), np.round(X * 10).astype(np.int64), X.astype(object)):
         m = MERIDIAN(device="cpu", n_epochs=5, seed=0).fit(arr)
         assert m.embedding_.shape == (24, 2) and np.isfinite(m.embedding_).all() and m.transform(arr[:4]).shape == (4, 2)
+
+
+def test_batched_patch_thickness_gram_budget_skip_preserves_exact_fallback():
+    """Skipped high-D Gram patches must stay -1.0 (never silently 0.0) and match exact fallback."""
+    from meridian import _arrays as xp
+    from meridian.geodesic import _batched_patch_thickness
+
+    rng = np.random.default_rng(123)
+    counts = np.array([100, 120, 140, 160, 180, 200, 220, 240], dtype=np.int64)
+    D = 8000
+    N = int(counts.sum())
+    X_np = rng.normal(size=(N, D)).astype(np.float32)
+    assign = np.repeat(np.arange(len(counts), dtype=np.int64), counts)
+    M = len(counts)
+    mu = np.zeros((M, D), dtype=np.float64)
+    for p in range(M):
+        mu[p] = X_np[assign == p].mean(axis=0, dtype=np.float64)
+    # Budget allows batch_all_gram (8 * 240^2 * 16 = 7.4 MiB <= 25 MiB) while single_b for n>=200 exceeds gram_room!
+    budget = 25 * 1024 * 1024
+    X_t = xp.as_tensor(X_np)
+    vp_t = xp.as_tensor(np.arange(N, dtype=np.int64), dtype=xp.long)
+    asg_t = xp.as_tensor(assign, dtype=xp.long)
+    mu_t = xp.as_tensor(mu, dtype=xp.float64)
+    got = _batched_patch_thickness(X_t, vp_t, asg_t, mu_t, counts, np.arange(M, dtype=np.int64), M, budget)
+    exact = np.empty(M, dtype=np.float64)
+    for p in range(M):
+        Xc = X_np[assign == p].astype(np.float64) - mu[p]
+        sv = np.linalg.svd(Xc, compute_uv=False)
+        tot = float(np.sum(sv * sv))
+        exact[p] = np.sqrt(max(float(np.sum(sv[2:] * sv[2:])) / max(tot, 1e-12), 0.0))
+    # Computed patches match exact SVD; budget-skipped patches MUST stay -1.0 (NOT 0.0!)
+    assert np.any(got < 0.0), "Test setup must skip at least one oversized Gram patch"
+    for p in range(M):
+        if got[p] >= 0.0:
+            assert abs(got[p] - exact[p]) < 1e-6
+        else:
+            assert got[p] == -1.0

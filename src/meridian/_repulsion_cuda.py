@@ -909,7 +909,7 @@ class CauchyRepulsion2D:
         self.pot = xp.empty(N, device=dev) if share is None else share.pot
         self.held = xp.empty(N, device=dev) if share is None else share.held
         self.cells = None if share is None else share.cells
-        self.box = self.count = self.fringe = self.fringe_charge = None
+        self.box = self.count = self.fringe = self.fringe_charge = self._coarse = None
         if self.is_cuda:
             self.basis = {} if share is None else share.basis
             self.pinned = grid_size is not None
@@ -934,7 +934,7 @@ class CauchyRepulsion2D:
             self.G = G
             self.outer = self.box = None
             if self.mesh is None or self.mesh.capacity < 2 * G or self.mesh.capacity >= 4 * G:
-                self.mesh = self.count = self.cell_token = None
+                self.mesh = self.coarser = self.count = self.cell_token = None
                 self.mesh = _Grid(2 * G, self.dev, self.basis)
             elif self.mesh.n != 2 * G:
                 self.mesh.resize(2 * G, self.basis)
@@ -967,7 +967,8 @@ class CauchyRepulsion2D:
         if self.for_trial:
             extent = w + 3.0 * t
         else:
-            w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
+            if width <= 0.94 * (G - 6) / _CUT:
+                w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
             extent = w
         self.limits = xp.tensor([[m - 0.5 * w for m in mid], [m + 0.5 * w for m in mid]], device=self.dev, dtype=xp.float64)
         n = 2 * G
@@ -990,7 +991,7 @@ class CauchyRepulsion2D:
             self.outer.position(mid, a, H)
             h, sites, inverse = H * a / n, n, 1.0 / (_CUT * H) ** 2
         else:
-            self.outer = self.coarser = None
+            self.outer = None
             h, sites, inverse = extent / (G - 6), G, 0.0
         self.h = h
         self.mesh.position(mid, sites, h, inverse)
@@ -1052,7 +1053,8 @@ class CauchyRepulsion2D:
         if self.for_trial:
             extent = w + 3.0 * t
         else:
-            w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
+            if width <= 0.94 * (G - 6) / _CUT:
+                w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
             extent = w
         n = 2 * G
         guard = int(_CUT) + 2
@@ -1366,8 +1368,11 @@ class CauchyRepulsion2D:
         rest, data = self._wide(Y, scales, False)
         if data is not None:
             dest.add_(data[0], alpha=2.0 / len(Y))
-        for w, s in rest:
-            dest.add_(self(Y / s, normalised=False)[0], alpha=w / s)
+        if rest:
+            if self._coarse is None:
+                self._coarse = CauchyRepulsion2D(self.N, self.dev, grid_size=self.meshes[0], share=self)
+            for w, s in rest:
+                dest.add_(self._coarse(Y / s, normalised=False)[0], alpha=w / s)
 
     def add_scales(self, Y, scales, A, row, steps, member, first, last, change):
         rest, data = self._wide(Y, scales, True)

@@ -180,7 +180,7 @@ __device__ __forceinline__ float along(const float* Y, const long long* id,
 }
 // The last column of S holds the products with the new query itself.
 extern "C" __global__ void chart(const float* __restrict__ products, const float* __restrict__ weight,
-        const float* __restrict__ reach, const float* __restrict__ near, const float* __restrict__ Y,
+        const float* __restrict__ reach, const float* __restrict__ scale_x, const float* __restrict__ near, const float* __restrict__ Y,
         const long long* __restrict__ ids, const float* __restrict__ origin, const float* __restrict__ copy,
         float* __restrict__ out, float* __restrict__ gram, int M, int k, int dim) {
     __shared__ float work[4][K][K+1];
@@ -206,7 +206,9 @@ extern "C" __global__ void chart(const float* __restrict__ products, const float
         }
         return;
     }
-    float share=1.f/(1.f+away*away*squares/trace);
+    float ratio=scale_x[i]/reach[i];
+    float share_step=1.f/hypotf(ratio,away*sqrtf(squares/trace));
+    float share=ratio*share_step;
     for (int j=0; j<=a; ++j) L[a][j]=0.f;
     float w=0.f;
     for (int c=0; c<dim; ++c) {
@@ -230,22 +232,23 @@ extern "C" __global__ void chart(const float* __restrict__ products, const float
     if (a<k) for (int j=0; j<=a; ++j) L[a][j]=S[a*(k+1)+j];
     __syncwarp();
     factor(L,ridge,k,a);
-    float rhs=a<k ? S[a*(k+1)+k]+ridge*w : 0.f;
+    float rhs_q=a<k ? S[a*(k+1)+k] : 0.f;
+    float rhs_r=a<k ? ridge*w : 0.f;
     for (int c=0; c<dim; ++c) {
         float v;
         float mean=along(Y,id,h,v,k,dim,a,c);
-        float s=solve(L,v,k,a), step=0.f;
-        for (int j=0; j<k; ++j) step+=pick(s,j)*pick(rhs,j);
+        float s=solve(L,v,k,a), step_q=0.f, step_r=0.f;
+        for (int j=0; j<k; ++j) { float sj=pick(s,j); step_q+=sj*pick(rhs_q,j); step_r+=sj*pick(rhs_r,j); }
         for (int e=0; e<dim && gram; ++e) {
             float v2;
             along(Y,id,h,v2,k,dim,a,e);
             float s2=solve(L,v2,k,a), delta=v2-ridge*s2;
             float g=0.f;
             for (int j=0; j<k; ++j) g+=pick(s,j)*pick(delta,j);
-            float f=own*share/reach[i];
+            float f=own*share_step/reach[i];
             if (!a) gram[((long long)i*dim+c)*dim+e]=f*f*g;
         }
-        if (!a) y[c]=copy[i]*origin[c]+own*(y[c]+share*(mean-y[c]+step));
+        if (!a) y[c]=copy[i]*origin[c]+own*(y[c]+share_step*step_q+share*(mean-y[c]+step_r));
     }
 }
 """
@@ -338,17 +341,19 @@ class FinishedMap:
             ids_s = ids[s].contiguous()
             if batch:
                 neigh_max = xp.where(ids_s < len(X), self.largest, batch_max[(ids_s - len(X)).clamp_min(0)]).amax(1)
+                scale_x_s = neigh_max.clamp_(1e-30)
                 reach_s = (batch_max[s] + neigh_max).clamp_(1e-30)
             else:
                 reach_s = reach[s]
+                scale_x_s = xp.full((len(ids_s),), max(self.largest, 1e-30), device=Y.device, dtype=Y.dtype)
             weight = self._weights(out[s], ids_s)
-            args = weight, reach_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]
+            args = weight, reach_s, scale_x_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]
             shape = len(weight), rows, dim
             if not Y.is_cuda:
                 from . import _host
                 if _host.run("place_chart", (x, *args, X), (*shape, a)):
                     continue
-            _run(b"chart", rows, dim, (products(x, X, ids_s, weight, reach_s, a), *args), shape)
+            _run(b"chart", rows, dim, (products(x, X, ids_s, weight, reach_s, a, scale_x=scale_x_s), *args), shape)
         return out, slope
 
     def _weights(self, place: xp.Tensor, ids: xp.Tensor) -> xp.Tensor:

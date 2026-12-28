@@ -8,6 +8,14 @@ from .primitives import far_norm_threshold
 
 
 
+def _inv_hypot1(r: xp.Tensor) -> xp.Tensor:
+    """Overflow-safe (1 + r^2)^(-1/2) for r >= 0, returning 0 at +inf."""
+    big = r > 1.0
+    inv = xp.where(big, 1.0 / r.clamp_min(1.0), xp.ones_like(r))
+    u = xp.where(big, inv, r)
+    return inv / (1.0 + u.square()).sqrt()
+
+
 def _shell_weights(dists: xp.Tensor, valid: xp.Tensor | None = None) -> xp.Tensor:
     """Unbiased outer-shell boundary taper: w_j = clamp((d_max - d_j) / (1e-3 * d_max), 0, 1).
 
@@ -36,8 +44,27 @@ def _shell_weights(dists: xp.Tensor, valid: xp.Tensor | None = None) -> xp.Tenso
 
 def _robust_scale(v: xp.Tensor) -> tuple[float, float]:
     med = float(xp.median(v).item())
-    mad = max(float((1.4826 * xp.median(xp.abs(v - med))).item()), 1e-6)
-    return med, mad
+    abs_dev = xp.abs(v - med)
+    mad = float((1.4826 * xp.median(abs_dev)).item())
+    if mad <= 1e-6:
+        nz = abs_dev > 1e-12
+        if not bool(nz.any().item()):
+            nz = abs_dev > 0.0
+        if bool(nz.any().item()):
+            mad = float((1.4826 * xp.median(abs_dev[nz])).item())
+            if mad <= 1e-6:
+                mad = float(v.double().std().item())
+    return med, max(mad, 1e-6)
+
+
+def _safe_log_ratio(num: xp.Tensor, den: xp.Tensor) -> xp.Tensor:
+    """Compute log(num / den) without float32 overflow/underflow at extreme scales."""
+    ratio = num / den
+    return xp.where(
+        xp.isfinite(ratio) & (ratio > 0),
+        xp.log(ratio),
+        xp.log(num) - xp.log(den),
+    )
 
 
 @xp.array_helper
@@ -81,7 +108,7 @@ def fit_ood_state(
             scale = xp.where(has, raw_scale, d_ref).clamp_min(1e-12)
             d_far = xp.where(valid, ref_knn_dists, xp.zeros_like(ref_knn_dists)).amax(dim=1)
             listed = xp.bincount(ref_knn_idx[valid].long(), minlength=len(d_ref))
-        log_iso = xp.log(d_ref / scale)
+        log_iso = _safe_log_ratio(d_ref, scale)
         st_i = _robust_scale(log_iso)
         nov_self = (log_iso - st_i[0]) / st_i[1]
         return {
@@ -132,12 +159,7 @@ def score_ood(
             scale = xp.where(has, raw_sc, xp.full_like(raw_sc, med_ref)).clamp_min(1e-12)
             k_pow = cnt.clamp_min(1.0)
         st_i = ood_dev_state["st_i"]
-        ratio = d_q / scale
-        log_iso = xp.where(
-            xp.isfinite(ratio) & (ratio > 0),
-            xp.log(ratio),
-            xp.log(d_q) - xp.log(scale),
-        )
+        log_iso = _safe_log_ratio(d_q, scale)
         novelty = (log_iso - st_i[0]) / st_i[1]
         st_s = ood_dev_state.get("st_s")
         if st_s is not None:
@@ -268,6 +290,29 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
         w_adj = weights * xp.exp(lv - lv.amax(dim=1, keepdim=True))
         w_sum = w_adj.sum(dim=1, keepdim=True)
         weights = xp.where(exact_hit | (w_sum <= 1e-12), weights, w_adj / w_sum.clamp_min(1e-12))
+    # Compiled OpenMP C++20 CPU fast path (10x+ faster on 220k 3-D megascale,
+    # exact T=1/4/8 bit-identity, falls back cleanly on GPU / far_mls / non-f32).
+    if (not x.is_cuda and k >= 2 and x.dtype == xp.float32
+            and dev_state["X_ref"].dtype == xp.float32 and dev_state["Y_ref"].dtype == xp.float32):
+        from . import _host
+        if _host.available():
+            near_chk = d.min(dim=1).values
+            far_norm = far_norm_threshold(x.dtype)
+            has_far = bool(((near_chk > far_norm) | (x.abs().amax(dim=1) > far_norm)).any().item())
+            if not has_far:
+                m_q, d_in = int(x.shape[0]), int(x.shape[1])
+                n_r, od = int(dev_state["Y_ref"].shape[0]), int(dev_state["Y_ref"].shape[1])
+                out_y = x.new_empty((m_q, od))
+                out_g = x.new_empty((m_q, od, od)) if sensitivity else x.new_empty((1,))
+                ok_host = _host.run(
+                    "place_landmarks",
+                    (x.contiguous(), dev_state["X_ref"].contiguous(), dev_state["Y_ref"].contiguous(),
+                     idx.long().contiguous(), d.float().contiguous(), weights.float().contiguous(),
+                     out_y, out_g),
+                    (m_q, n_r, d_in, int(k), od, int(steps), 1 if sensitivity else 0),
+                )
+                if ok_host:
+                    return out_y, (out_g if sensitivity else None)
     r2 = (nbr[:, :, None] - nbr[:, None]).square().sum(3)
     if k > 1:
         r2_max = r2.amax(dim=(1, 2))
@@ -300,7 +345,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
     near = d.min(dim=1).values
     y_placed, gram = y, d.new_zeros((len(d), nbr.shape[2], nbr.shape[2]))                  # one neighbour: every query near it takes its place
     # 3. Dual k x k kernel-ridge Moving Least Squares (1st-order local tangent projection)
-    # with continuous 1-Lipschitz OOD attenuation alpha_tan = 1 / (1 + d_min^2 / tr(K)).
+    # with continuous 1-Lipschitz monotone OOD attenuation alpha_tan = 1 / sqrt(1 + d_min^2 / tr(K)).
     if k >= 2:
         g_sum = gc.sum(dim=1, keepdim=True)
         g = gc / g_sum.clamp_min(1.e-12)
@@ -329,7 +374,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
                 rhs_n = xp.bmm(Xw[near_ids], (x[near_ids] - x_bar[near_ids]).unsqueeze(-1))
                 coef_n = xp.linalg.solve(A_mat[near_ids], rhs_n)
                 dy_n = xp.bmm(Yw[near_ids].transpose(1, 2), coef_n).squeeze(-1)
-                at_n = 1.0 / (1.0 + near[near_ids].square() / trK[near_ids].clamp_min(1.e-12))
+                at_n = _inv_hypot1(near[near_ids] / trK[near_ids].clamp_min(1.e-12).sqrt())
                 ok_n = (trK[near_ids] > 1.e-12) & (g_sum[near_ids].squeeze(1) > 1.e-12)
                 bad_n = ok_n & ~xp.isfinite(dy_n).all(dim=1)
                 if bool(bad_n.any().item()):
@@ -345,7 +390,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
             rhs = xp.bmm(Xw, (x - x_bar).unsqueeze(-1))
             coef = xp.linalg.solve(A_mat, rhs)
             dy = xp.bmm(Yw.transpose(1, 2), coef).squeeze(-1)
-            alpha_tan = 1.0 / (1.0 + near.square() / trK.clamp_min(1.e-12))
+            alpha_tan = _inv_hypot1(near / trK.clamp_min(1.e-12).sqrt())
             ok_mls = (trK > 1.e-12) & (g_sum.squeeze(1) > 1.e-12)
             y_placed = xp.where(ok_mls[:, None], y + alpha_tan[:, None] * dy, y)
             bad_post = ok_mls & ~xp.isfinite(dy).all(dim=1)
@@ -354,7 +399,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
         if far_ids is not None:
             near_f = near[far_ids].double()
             trK_f = trK[far_ids].double().clamp_min(1.e-12)
-            at64_f = 1.0 / (1.0 + (near_f * near_f) / trK_f)
+            at64_f = _inv_hypot1(near_f / trK_f.sqrt())
             # Attenuate (x - x_bar) before solving only for overflow-risk rows.
             dx_att = (at64_f[:, None] * (x[far_ids].double() - x_bar[far_ids].double())).to(x.dtype)
             rhs_f = xp.bmm(Xw[far_ids], dx_att.unsqueeze(-1))

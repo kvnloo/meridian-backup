@@ -6,6 +6,9 @@ import sys
 
 import numpy as np
 
+if "GOMP_SPINCOUNT" not in os.environ and "OMP_WAIT_POLICY" not in os.environ:
+    os.environ["GOMP_SPINCOUNT"] = "0"
+
 try:
     from . import _accelerator
 except ImportError:
